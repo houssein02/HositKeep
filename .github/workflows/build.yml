@@ -42,6 +42,14 @@ jobs:
           file artefact/HositKeep.dylib
           lipo -info artefact/HositKeep.dylib
           lipo -info artefact/HositKeep.dylib | grep -q arm64
+          otool -L artefact/HositKeep.dylib
+          # Refuser toute dylib liée à CydiaSubstrate : absent dans une
+          # application injectée sans jailbreak, Instagram se fermait
+          # tout de suite à l'ouverture.
+          if otool -L artefact/HositKeep.dylib | grep -qi substrate; then
+            echo "ERREUR: dylib liée à CydiaSubstrate, injection GBox impossible"
+            exit 1
+          fi
           ls -la artefact/
 
       - name: Envoyer la dylib
