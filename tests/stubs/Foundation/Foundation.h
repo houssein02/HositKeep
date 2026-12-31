@@ -66,9 +66,12 @@ static inline void dispatch_once(dispatch_once_t *p, dispatch_block_t b){ if(!*p
 - (BOOL)boolForKey:(NSString *)k;
 - (void)setBool:(BOOL)v forKey:(NSString *)k;
 @end
+@interface NSNotification : NSObject
+@end
 @interface NSNotificationCenter : NSObject
 + (instancetype)defaultCenter;
 - (void)postNotificationName:(NSString *)n object:(id)o;
+- (id)addObserverForName:(NSString *)n object:(id)o queue:(id)q usingBlock:(void (^)(NSNotification *))b;
 @end
 void NSLog(NSString *format, ...);
 #ifndef nil
