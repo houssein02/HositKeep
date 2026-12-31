@@ -16,7 +16,7 @@
 #import "HKPreferences.h"
 #import "HKSettingsViewController.h"
 
-@interface IGTabBarButton : UIView
+@interface IGTabBarButton : UIControl
 @end
 
 static BOOL HKClassExists(NSString *name) {
