@@ -39,6 +39,7 @@ enum { UIGestureRecognizerStateBegan = 1 };
 @interface UIWindowScene : UIScene
 @property (nonatomic, readonly) NSArray<UIWindow *> *windows;
 @end
+extern NSString *const UIApplicationDidFinishLaunchingNotification;
 @interface UIApplication : UIResponder
 + (instancetype)sharedApplication;
 @property (nonatomic, readonly) NSSet<UIScene *> *connectedScenes;
