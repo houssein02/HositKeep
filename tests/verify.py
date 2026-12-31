@@ -151,7 +151,7 @@ if clang.returncode == 0:
                 "tests/.tmp_syntax/Tweak_syntax.m"]:
         result = subprocess.run(
             ["clang", "-fsyntax-only", "-x", "objective-c",
-             "-fobjc-arc", "-fobjc-runtime=gnustep-2.0", "-fblocks", "-Wno-objc-root-class", "-Wno-int-conversion", "-Wno-incompatible-pointer-types", "-Wno-objc-method-access",
+             "-fobjc-arc", "-fblocks", "-Wno-objc-root-class", "-Wno-int-conversion", "-Wno-incompatible-pointer-types", "-Wno-objc-method-access",
              "-I", str(ROOT / "tests" / "stubs"),
              "-I", str(ROOT / "src"),
              str(ROOT / rel)],
