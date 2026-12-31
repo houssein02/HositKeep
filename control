@@ -1,0 +1,9 @@
+Package: com.hosit.hositkeep
+Name: HositKeep
+Version: 1.0.0
+Architecture: iphoneos-arm64
+Description: Garde les messages éphémères et les médias vue unique, sans alerte capture. Réglages : appui long sur le bouton profil.
+Maintainer: Hosit
+Author: Hosit
+Section: Tweaks
+Depends: mobilesubstrate
