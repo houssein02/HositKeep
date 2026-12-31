@@ -6,9 +6,9 @@
    classes hookées et réglages correspondent entre .h, .m et Tweak.x.
 3. Équilibre accolades/parenthèses/crochets de chaque source.
 4. Syntaxe Objective-C vérifiée par clang avec des en-têtes factices
-   (tests/stubs) : Tweak.x est d'abord traduit de Logos en ObjC plain.
+   (tests/stubs) : Tweak.x est de l'Objective-C plain, sans Logos.
 5. Scénarios : chaque fonction a son interrupteur, défaut activé,
-   hooks défensifs (groupes installés seulement si classe présente),
+   hooks défensifs (classe et méthode vérifiées, aucun substrate),
    aucune permission, aucun réseau, aucun timer.
 """
 import pathlib
@@ -41,6 +41,14 @@ makefile = read("Makefile")
 for src in ["src/Tweak.x", "src/HKPreferences.m", "src/HKSettingsViewController.m"]:
     check(f"Makefile compile {src}", src in makefile)
 check("Makefile cible Instagram", "INSTALL_TARGET_PROCESSES = Instagram" in makefile)
+# Cause du plantage au lancement : tweak.mk lie CydiaSubstrate, absent
+# dans une application injectée sans jailbreak (GBox). La dylib doit
+# être une bibliothèque autonome, hooks via le runtime ObjC.
+check("Makefile bibliothèque autonome (library.mk)", "library.mk" in makefile)
+check("Makefile sans tweak.mk / CydiaSubstrate", "include $(THEOS_MAKE_PATH)/tweak.mk" not in makefile)
+workflow = read(".github/workflows/build.yml")
+check("fabrication refuse une dylib liée à CydiaSubstrate",
+      "otool -L" in workflow and "substrate" in workflow.lower())
 
 with open(ROOT / "HositKeep.plist", "rb") as fh:
     plist = plistlib.load(fh)
@@ -78,14 +86,18 @@ for cls in ["IGDirectRealtimeIrisThreadDelta", "IGDirectMessageUpdate",
             "IGScreenshotObserver", "IGDirectMediaViewerViewController",
             "IGStoryViewerViewController",
             "IGDirectVisualMessageViewerController", "IGTabBarButton"]:
-    check(f"hook {cls}", f"%hook {cls}" in tweak)
+    check(f"hook {cls}", f'HKClass(@"{cls}")' in tweak)
 
-# Hooks défensifs : groupes + installation conditionnelle
-for group in ["HKKeepEphemeral", "HKKeepViewOnce", "HKNoScreenshotAlert",
-              "HKSettingsEntry"]:
-    check(f"groupe {group}", f"%group {group}" in tweak)
-    check(f"init conditionnel {group}", f"%init({group})" in tweak)
-check("vérification existence des classes", "HKClassExists" in tweak)
+# Hooks défensifs : runtime ObjC, classe ET méthode vérifiées, aucun
+# Logos / substrate (cause du plantage au lancement via GBox)
+check("aucun Logos %hook", "%hook" not in tweak)
+check("aucun %ctor Logos", "%ctor" not in tweak)
+check("échange d'implémentations runtime", "class_replaceMethod" in tweak)
+check("méthode vérifiée avant hook", "class_getInstanceMethod" in tweak
+      and "class_getClassMethod" in tweak)
+check("constructeur dylib", "__attribute__((constructor))" in tweak)
+check("réessai après lancement application",
+      "UIApplicationDidFinishLaunchingNotification" in tweak)
 
 # Réglages : appui long profil, 3 interrupteurs
 check("appui long 0,5 s", "minimumPressDuration = 0.5" in tweak)
@@ -117,9 +129,7 @@ for rel in ["src/Tweak.x", "src/HKPreferences.h", "src/HKPreferences.m",
         check(f"{rel} équilibre {open_c}{close_c}",
               text.count(open_c) == text.count(close_c))
 
-# %hook / %group / %end équilibrés dans Tweak.x
-check("Tweak.x %hook/%group/%end",
-      tweak.count("%hook") + tweak.count("%group") <= tweak.count("%end"))
+check("aucun %end Logos", "%end" not in tweak)
 
 # 4. Syntaxe clang avec en-têtes factices
 def logos_to_objc(text):
@@ -143,7 +153,7 @@ def logos_to_objc(text):
 
 tmp = ROOT / "tests" / ".tmp_syntax"
 tmp.mkdir(exist_ok=True)
-(tmp / "Tweak_syntax.m").write_text(logos_to_objc(tweak), encoding="utf-8")
+(tmp / "Tweak_syntax.m").write_text(tweak, encoding="utf-8")
 
 clang = subprocess.run(["which", "clang"], capture_output=True, text=True)
 if clang.returncode == 0:
