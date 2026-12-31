@@ -1,0 +1,52 @@
+name: Build HositKeep
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+
+jobs:
+  build:
+    runs-on: macos-14
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Vérifications
+        run: python3 tests/verify.py
+
+      - name: Installer les dépendances
+        run: brew install ldid make
+
+      - name: Installer Theos et le SDK iOS 16.5
+        run: |
+          git clone --recursive --depth 1 https://github.com/theos/theos.git "$HOME/theos"
+          mkdir -p "$HOME/theos/sdks"
+          git clone -n --depth 1 --filter=tree:0 https://github.com/theos/sdks.git "$HOME/theos-sdks"
+          cd "$HOME/theos-sdks"
+          git sparse-checkout set --no-cone iPhoneOS16.5.sdk
+          git checkout
+          mv iPhoneOS16.5.sdk "$HOME/theos/sdks/"
+          ls "$HOME/theos/sdks/"
+          echo "THEOS=$HOME/theos" >> "$GITHUB_ENV"
+
+      - name: Fabriquer la dylib arm64
+        run: |
+          export THEOS="$HOME/theos"
+          MAKE="$(command -v gmake || command -v make)"
+          "$MAKE" clean
+          "$MAKE" FINALPACKAGE=1 ARCHS=arm64
+          mkdir -p artefact
+          DYLIB="$(find .theos -name 'HositKeep.dylib' -type f | head -n 1)"
+          test -n "$DYLIB"
+          cp "$DYLIB" artefact/HositKeep.dylib
+          file artefact/HositKeep.dylib
+          lipo -info artefact/HositKeep.dylib
+          lipo -info artefact/HositKeep.dylib | grep -q arm64
+          ls -la artefact/
+
+      - name: Envoyer la dylib
+        uses: actions/upload-artifact@v4
+        with:
+          name: HositKeep-dylib
+          path: artefact/HositKeep.dylib
+          if-no-files-found: error
