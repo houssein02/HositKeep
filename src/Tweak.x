@@ -16,6 +16,9 @@
 #import "HKPreferences.h"
 #import "HKSettingsViewController.h"
 
+@interface IGTabBarButton : UIView
+@end
+
 static BOOL HKClassExists(NSString *name) {
     return objc_getClass(name.UTF8String) != Nil;
 }
