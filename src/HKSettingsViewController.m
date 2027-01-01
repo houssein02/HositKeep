@@ -1,5 +1,8 @@
 #import "HKSettingsViewController.h"
 #import "HKPreferences.h"
+#import <objc/runtime.h>
+#import <stdlib.h>
+#import <string.h>
 
 @interface HKSettingRow : NSObject
 @property (nonatomic, copy) NSString *title;
@@ -24,6 +27,7 @@
 
 @interface HKSettingsViewController ()
 @property (nonatomic, strong) NSArray<HKSettingRow *> *rows;
+@property (nonatomic, strong) NSArray<NSString *> *diagnosticLines;
 @end
 
 @implementation HKSettingsViewController
@@ -62,6 +66,59 @@
     [presenter presentViewController:nav animated:YES completion:nil];
 }
 
+
+// Diagnostic intégré, sans réseau : classes Direct déjà chargées et
+// sélecteurs connus présents, pour capture d'écran de Hosit (Instagram 460,
+// aucune source publique ne donne ses classes fermées RyukGram/Regram).
+- (NSArray<NSString *> *)buildDiagnosticLines {
+    NSArray<NSString *> *selectors = @[
+        @"removeItemWithMessageId:", @"removeMessageWithMessageId:",
+        @"viewMode", @"_applyThreadUpdates:",
+        @"_applyThreadUpdates:appliedInMemoryBlock:",
+        @"_applyThreadUpdates:completion:",
+        @"_applyThreadUpdates:completion:userAccess:",
+        @"matchAddMessageDelta:deleteThreadDelta:createReactionDelta:deleteMessageDelta:deleteReactionDelta:",
+        @"removeMessageWithClientContext:", @"removeMessageWithServerId:",
+        @"removeMessage:", @"removeMessageWithId:",
+        @"removeMessageWithId:fromThreadId:",
+        @"removeMessageWithServerId:fromThreadId:",
+        @"visualMessageViewerController:didDetectScreenshotForVisualMessage:atIndex:",
+        @"visualMessageViewerController:didBeginPlaybackForVisualMessage:atIndex:",
+        @"visualMessageViewerController:didEndPlaybackForVisualMessage:atIndex:mediaCurrentTime:forNavType:"];
+    NSMutableArray<NSString *> *lines = [NSMutableArray array];
+    unsigned int count = 0;
+    Class *classes = objc_copyClassList(&count);
+    for (unsigned int i = 0; classes && i < count; i++) {
+        const char *raw = class_getName(classes[i]);
+        if (!raw) continue;
+        BOOL relevant = strstr(raw, "Direct") || strcmp(raw, "MDCoreDelta") == 0;
+        if (!relevant) continue;
+        NSMutableArray<NSString *> *present = [NSMutableArray array];
+        for (NSString *name in selectors) {
+            SEL sel = NSSelectorFromString(name);
+            if (class_getInstanceMethod(classes[i], sel) ||
+                class_getClassMethod(classes[i], sel)) {
+                [present addObject:name];
+            }
+        }
+        BOOL keyClass = strstr(raw, "Applicator") || strstr(raw, "VisualMessage") ||
+            strstr(raw, "MessageUpdate") || strstr(raw, "Iris") ||
+            strstr(raw, "PublishedMessage") || strstr(raw, "DirectCache") ||
+            strstr(raw, "ThreadDelta") || strcmp(raw, "MDCoreDelta") == 0;
+        if (!present.count && !keyClass) continue;
+        [lines addObject:[NSString stringWithFormat:@"%@\n%@",
+            [NSString stringWithUTF8String:raw],
+            present.count ? [present componentsJoinedByString:@", "]
+                          : @"aucun sélecteur connu"]];
+        if (lines.count >= 120) break;
+    }
+    if (classes) free(classes);
+    if (!lines.count) {
+        [lines addObject:@"Aucune classe Direct chargée\nOuvre tes messages, reviens ici, capture"];
+    }
+    return [lines sortedArrayUsingSelector:@selector(compare:)];
+}
+
 - (void)viewDidLoad {
     [super viewDidLoad];
 
@@ -83,6 +140,7 @@
                                key:HKPrefDisableScreenshotAlert],
     ];
 
+    self.diagnosticLines = [self buildDiagnosticLines];
     self.tableView.rowHeight = UITableViewAutomaticDimension;
     self.tableView.estimatedRowHeight = 64.0;
 }
@@ -94,18 +152,24 @@
 #pragma mark - Table view
 
 - (NSInteger)numberOfSectionsInTableView:(UITableView *)tableView {
-    return 1;
+    return 2;
 }
 
 - (NSInteger)tableView:(UITableView *)tableView numberOfRowsInSection:(NSInteger)section {
-    return (NSInteger)self.rows.count;
+    return section == 0 ? (NSInteger)self.rows.count
+                        : (NSInteger)self.diagnosticLines.count;
 }
 
 - (NSString *)tableView:(UITableView *)tableView titleForHeaderInSection:(NSInteger)section {
-    return @"Fonctions";
+    return section == 0 ? @"Fonctions" : @"Diagnostic Instagram (capture à envoyer)";
 }
 
 - (NSString *)tableView:(UITableView *)tableView titleForFooterInSection:(NSInteger)section {
+    if (section == 1) {
+        return @"Ouvre d'abord tes messages Instagram, puis reviens ici et "
+               @"envoie une capture de cette liste. Aucune donnée envoyée "
+               @"par l'application.";
+    }
     return @"Active ou désactive chaque fonction. Le changement est immédiat, "
            @"sans redémarrer Instagram. Réglages : appui long sur le bouton "
            @"profil en bas à droite.";
@@ -126,6 +190,19 @@
         cell.accessoryView = toggle;
     }
 
+    if (indexPath.section == 1) {
+        cell.accessoryView = nil;
+        cell.textLabel.text = self.diagnosticLines[(NSUInteger)indexPath.row];
+        cell.textLabel.numberOfLines = 0;
+        cell.detailTextLabel.text = nil;
+        return cell;
+    }
+    if (![cell.accessoryView isKindOfClass:[UISwitch class]]) {
+        UISwitch *toggle = [[UISwitch alloc] initWithFrame:CGRectZero];
+        [toggle addTarget:self action:@selector(switchChanged:)
+         forControlEvents:UIControlEventValueChanged];
+        cell.accessoryView = toggle;
+    }
     HKSettingRow *row = self.rows[(NSUInteger)indexPath.row];
     cell.textLabel.text = row.title;
     cell.textLabel.numberOfLines = 0;

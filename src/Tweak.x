@@ -161,6 +161,106 @@ static NSInteger hk_scanViewMode(id self, SEL _cmd) {
     return mode;
 }
 
+
+// Chemins réels relevés dans Albrhi (public, testé Instagram 410/439/441,
+// mentions 450.1/456) : la suppression arrive par les applicators Iris/cache
+// ou par MDCoreDelta (MSYS), pas seulement par les fabriques SCInsta 418.
+// Aucune source publique 460 fermée (RyukGram/Regram) ne donne ses classes.
+static void HKDefuseThreadUpdates(id updates, NSInteger depth) {
+    if (!updates || depth > 4) return;
+    if ([updates isKindOfClass:[NSArray class]] ||
+        [updates isKindOfClass:[NSSet class]]) {
+        for (id element in updates) HKDefuseThreadUpdates(element, depth + 1);
+        return;
+    }
+    if ([updates isKindOfClass:[NSDictionary class]]) {
+        for (id element in [(NSDictionary *)updates allValues])
+            HKDefuseThreadUpdates(element, depth + 1);
+        return;
+    }
+    Class cls = object_getClass(updates);
+    Ivar keysIvar = class_getInstanceVariable(cls, "_removeMessages_messageKeys");
+    if (keysIvar) {
+        id keys = object_getIvar(updates, keysIvar);
+        if ([keys isKindOfClass:[NSArray class]] && [(NSArray *)keys count] > 0) {
+            object_setIvarWithStrongDefault(updates, keysIvar, @[]);
+        }
+        return;
+    }
+    Ivar messageUpdate = class_getInstanceVariable(cls, "_messageUpdate");
+    if (messageUpdate) {
+        HKDefuseThreadUpdates(object_getIvar(updates, messageUpdate), depth + 1);
+        return;
+    }
+    id nested = nil;
+    @try { nested = [updates valueForKey:@"threadUpdates"]; } @catch (id e) {}
+    if (nested && nested != updates) {
+        HKDefuseThreadUpdates(nested, depth + 1);
+        return;
+    }
+    BOOL followed = NO;
+    unsigned int count = 0;
+    Ivar *fields = class_copyIvarList(cls, &count);
+    for (unsigned int i = 0; fields && i < count; i++) {
+        const char *encoding = ivar_getTypeEncoding(fields[i]);
+        if (!encoding || encoding[0] != '@') continue;
+        if (!strstr(encoding, "MessageUpdate") && !strstr(encoding, "ThreadUpdate")) continue;
+        followed = YES;
+        HKDefuseThreadUpdates(object_getIvar(updates, fields[i]), depth + 1);
+    }
+    if (fields) free(fields);
+    if (followed) return;
+    unsigned int methodCount = 0;
+    Method *methods = class_copyMethodList(cls, &methodCount);
+    for (unsigned int i = 0; methods && i < methodCount; i++) {
+        SEL selector = method_getName(methods[i]);
+        NSString *name = NSStringFromSelector(selector);
+        if ([name containsString:@":"]) continue;
+        if (![name containsString:@"pdate"]) continue;
+        char *returnType = method_copyReturnType(methods[i]);
+        BOOL returnsObject = returnType && returnType[0] == '@';
+        free(returnType);
+        if (!returnsObject) continue;
+        id value = nil;
+        IMP imp = method_getImplementation(methods[i]);
+        @try { value = ((id (*)(id, SEL))imp)(updates, selector); } @catch (id e) {}
+        if (value && value != updates) HKDefuseThreadUpdates(value, depth + 1);
+    }
+    if (methods) free(methods);
+}
+
+static void hk_apply1(id self, SEL _cmd, id updates) {
+    if ([[HKPreferences sharedPreferences] keepEphemeralMessages])
+        HKDefuseThreadUpdates(updates, 0);
+    IMP original = HKScanOriginal(self, _cmd, NO);
+    if (original) ((void (*)(id, SEL, id))original)(self, _cmd, updates);
+}
+static void hk_apply2(id self, SEL _cmd, id updates, id second) {
+    if ([[HKPreferences sharedPreferences] keepEphemeralMessages])
+        HKDefuseThreadUpdates(updates, 0);
+    IMP original = HKScanOriginal(self, _cmd, NO);
+    if (original) ((void (*)(id, SEL, id, id))original)(self, _cmd, updates, second);
+}
+static void hk_apply3(id self, SEL _cmd, id updates, id second, id third) {
+    if ([[HKPreferences sharedPreferences] keepEphemeralMessages])
+        HKDefuseThreadUpdates(updates, 0);
+    IMP original = HKScanOriginal(self, _cmd, NO);
+    if (original) ((void (*)(id, SEL, id, id, id))original)(self, _cmd, updates, second, third);
+}
+static void hk_mdCoreMatch(id self, SEL _cmd, id addMessage, id deleteThread,
+                           id createReaction, id deleteMessage, id deleteReaction) {
+    IMP original = HKScanOriginal(self, _cmd, NO);
+    if (!original) return;
+    if ([[HKPreferences sharedPreferences] keepEphemeralMessages] && deleteMessage) {
+        void (^swallow)(id) = ^(id delta) { (void)delta; };
+        ((void (*)(id, SEL, id, id, id, id, id))original)(
+            self, _cmd, addMessage, deleteThread, createReaction, swallow, deleteReaction);
+        return;
+    }
+    ((void (*)(id, SEL, id, id, id, id, id))original)(
+        self, _cmd, addMessage, deleteThread, createReaction, deleteMessage, deleteReaction);
+}
+
 // Cause probable de l'échec chez Hosit : les classes Direct
 // d'Instagram sont chargées à la demande, après le lancement. Les
 // hooks posés au constructeur et à DidFinishLaunching ne les
@@ -176,11 +276,30 @@ static void HKScanDirectClasses(void) {
     SEL viewMode = @selector(viewMode);
     for (unsigned int i = 0; i < count; i++) {
         const char *name = class_getName(classes[i]);
-        if (!name || !strstr(name, "Direct")) continue;
+        if (!name) continue;
+        if (strcmp(name, "MDCoreDelta") == 0) {
+            HKSwizzleOwn(classes[i],
+                @selector(matchAddMessageDelta:deleteThreadDelta:createReactionDelta:deleteMessageDelta:deleteReactionDelta:),
+                (IMP)hk_mdCoreMatch, NO);
+            continue;
+        }
+        if (!strstr(name, "Direct")) continue;
         HKSwizzleOwn(classes[i], removeItem, (IMP)hk_scanRemove, YES);
         HKSwizzleOwn(classes[i], removeMessage, (IMP)hk_scanRemove, YES);
-        if (strstr(name, "VisualMessage")) {
+        if (strstr(name, "VisualMessage") ||
+            strstr(name, "PublishedMessageVisualMediaInfo")) {
             HKSwizzleOwn(classes[i], viewMode, (IMP)hk_scanViewMode, NO);
+        }
+        if (strstr(name, "DirectRealtimeIrisDeltaApplicator") ||
+            strstr(name, "DirectCacheUpdatesApplicator")) {
+            HKSwizzleOwn(classes[i], @selector(_applyThreadUpdates:),
+                         (IMP)hk_apply1, NO);
+            HKSwizzleOwn(classes[i], @selector(_applyThreadUpdates:appliedInMemoryBlock:),
+                         (IMP)hk_apply2, NO);
+            HKSwizzleOwn(classes[i], @selector(_applyThreadUpdates:completion:),
+                         (IMP)hk_apply2, NO);
+            HKSwizzleOwn(classes[i], @selector(_applyThreadUpdates:completion:userAccess:),
+                         (IMP)hk_apply3, NO);
         }
     }
     free(classes);
@@ -313,6 +432,19 @@ static void HKInstallHooks(void) {
     HKSwizzle(HKClass(@"IGDirectVisualMessage"),
               @selector(viewMode),
               (IMP)hk_viewMode, &hk_orig_viewMode, NO);
+    HKSwizzleOwn(HKClass(@"IGDirectPublishedMessageVisualMediaInfo"),
+                 @selector(viewMode), (IMP)hk_scanViewMode, NO);
+    HKSwizzleOwn(HKClass(@"MDCoreDelta"),
+        @selector(matchAddMessageDelta:deleteThreadDelta:createReactionDelta:deleteMessageDelta:deleteReactionDelta:),
+        (IMP)hk_mdCoreMatch, NO);
+    for (NSString *applicator in @[@"IGDirectRealtimeIrisDeltaApplicator",
+                                   @"IGDirectCacheUpdatesApplicator"]) {
+        Class cls = HKClass(applicator);
+        HKSwizzleOwn(cls, @selector(_applyThreadUpdates:), (IMP)hk_apply1, NO);
+        HKSwizzleOwn(cls, @selector(_applyThreadUpdates:appliedInMemoryBlock:), (IMP)hk_apply2, NO);
+        HKSwizzleOwn(cls, @selector(_applyThreadUpdates:completion:), (IMP)hk_apply2, NO);
+        HKSwizzleOwn(cls, @selector(_applyThreadUpdates:completion:userAccess:), (IMP)hk_apply3, NO);
+    }
 
     HKSwizzle(HKClass(@"IGStoryViewerContainerView"),
               @selector(setShouldBlockScreenshot:viewModel:),
