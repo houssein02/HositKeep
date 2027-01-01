@@ -18,6 +18,14 @@ Class *objc_copyClassList(unsigned int *outCount);
 Method *class_copyMethodList(Class cls, unsigned int *outCount);
 SEL method_getName(Method method);
 BOOL sel_isEqual(SEL lhs, SEL rhs);
+typedef struct objc_ivar *Ivar;
+Ivar class_getInstanceVariable(Class cls, const char *name);
+id object_getIvar(id object, Ivar ivar);
+void object_setIvarWithStrongDefault(id object, Ivar ivar, id value);
+Ivar *class_copyIvarList(Class cls, unsigned int *outCount);
+const char *ivar_getTypeEncoding(Ivar ivar);
+const char *ivar_getName(Ivar ivar);
+char *method_copyReturnType(Method method);
 id objc_getAssociatedObject(id object, const void *key);
 void objc_setAssociatedObject(id object, const void *key, id value, unsigned long policy);
 #define OBJC_ASSOCIATION_RETAIN_NONATOMIC 1
