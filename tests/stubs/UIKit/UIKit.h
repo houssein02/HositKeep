@@ -26,6 +26,7 @@ enum { UIGestureRecognizerStateBegan = 1 };
 @property (nonatomic) CGRect frame;
 @property (nonatomic, readonly) CGRect bounds;
 @property (nonatomic, readonly) UIView *superview;
+@property (nonatomic, readonly) NSArray<UIView *> *subviews;
 @property (nonatomic, readonly) UIWindow *window;
 @property (nonatomic, copy) NSString *accessibilityIdentifier;
 - (instancetype)initWithFrame:(CGRect)frame;
