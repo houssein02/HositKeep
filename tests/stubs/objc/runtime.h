@@ -25,7 +25,9 @@ void object_setIvarWithStrongDefault(id object, Ivar ivar, id value);
 Ivar *class_copyIvarList(Class cls, unsigned int *outCount);
 const char *ivar_getTypeEncoding(Ivar ivar);
 const char *ivar_getName(Ivar ivar);
+ptrdiff_t ivar_getOffset(Ivar ivar);
 char *method_copyReturnType(Method method);
+char *method_copyArgumentType(Method method, unsigned int index);
 id objc_getAssociatedObject(id object, const void *key);
 void objc_setAssociatedObject(id object, const void *key, id value, unsigned long policy);
 #define OBJC_ASSOCIATION_RETAIN_NONATOMIC 1
