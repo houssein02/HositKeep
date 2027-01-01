@@ -112,6 +112,20 @@ check("réessai retour premier plan",
       "UIApplicationDidBecomeActiveNotification" in tweak)
 check("réessais différés uniques", "dispatch_after" in tweak)
 check("registre origine par classe", "hk_scanOriginals" in tweak)
+# Chemins Albrhi public (410/439/441, mentions 450/456), pas de source 460
+for cls in ["IGDirectRealtimeIrisDeltaApplicator", "IGDirectCacheUpdatesApplicator",
+            "MDCoreDelta", "IGDirectPublishedMessageVisualMediaInfo"]:
+    check(f"chemin suppression {cls}", cls in tweak)
+for sel in ["_applyThreadUpdates:", "_applyThreadUpdates:appliedInMemoryBlock:",
+            "_applyThreadUpdates:completion:",
+            "_applyThreadUpdates:completion:userAccess:",
+            "matchAddMessageDelta:deleteThreadDelta:createReactionDelta:deleteMessageDelta:deleteReactionDelta:",
+            "_removeMessages_messageKeys"]:
+    check(f"sélecteur suppression {sel}", sel in tweak)
+check("diagnostic réglages classes Direct",
+      "buildDiagnosticLines" in settings_m and "objc_copyClassList" in settings_m
+      and "Diagnostic Instagram" in settings_m)
+check("diagnostic sans réseau", "NSURLSession" not in settings_m)
 
 # Réglages : appui long profil, 3 interrupteurs
 check("appui long 0,5 s", "minimumPressDuration = 0.5" in tweak)
