@@ -132,7 +132,9 @@ for cls in ["IGDirectCacheDisappearingMessagesExpirationScheduler",
             "IGDirectQuickSyncDeltaApplicator", "IGDirectCache"]:
     check(f"classe 460 {cls}", cls in tweak or cls in settings_m or cls in tweak)
 check("scheduler expiration hooké générique",
-      "expirationscheduler" in tweak and "HKScanOwnMethods" in tweak)
+      "IGDirectCacheDisappearingMessagesExpirationScheduler" in tweak
+      and 'containsString:@"expir"' in tweak
+      and "HKScanOwnMethods" in tweak)
 check("event logger screenshot 460",
       'HKClass(@"IGDirectVisualMessageViewerEventLogger")' in tweak
       and "didEndPlaybackForVisualMessage" in tweak)
@@ -147,6 +149,43 @@ check("diagnostic ciblé mots-clés",
 check("diagnostic bouton copier",
       "copyDiagnostic" in settings_m and "UIPasteboard" in settings_m
       and "Copier" in settings_m)
+# Disparition après lecture (réglage Instagram de Hosit) : le minuteur
+# part d'un événement seen/read, pas seulement d'une suppression.
+check("après lu : déclencheur seen/read classes expiration",
+      "HKNameSaysAfterRead" in tweak and "afterseen" in tweak
+      and "afterread" in tweak and "HKShouldSwallow(self, _cmd)" in tweak)
+check("après lu : scheduler avale seen/viewed",
+      'containsString:@"seen"' in tweak
+      and 'containsString:@"viewed"' in tweak)
+check("après lu : date/durée disparition repoussée",
+      "expiryValue" in tweak and "timetolive" in tweak)
+check("après lu : actions 4 arguments / retour BOOL",
+      "hk_genericId4" in tweak and "hk_genericBool4" in tweak
+      and "arity <= 4" in tweak)
+check("après lu : diagnostic seen et réglage libellé",
+      "afterseen" in settings_m
+      and "après lecture" in settings_m)
+# Tous minuteurs de disparition, pas seulement après lecture ni 24 h :
+# durée programmée quelconque, rétention/durée de vie, setters, champs
+# numériques (86400 s pour 24 h) et clés de dictionnaire.
+check("tous minuteurs : rétention/durée de vie/compte à rebours",
+      "HKNameSaysRetention" in tweak and "retention" in tweak
+      and "lifetime" in tweak and "countdown" in tweak)
+check("tous minuteurs : setters date/durée avalés, désactivation passe",
+      "hk_setterId1" in tweak and "hk_setterDouble1" in tweak
+      and "hk_setterInteger1" in tweak and "hk_setterBool1" in tweak
+      and "method_copyArgumentType" in tweak)
+check("tous minuteurs : mode énumération forcé désactivé",
+      "hk_genericZeroInteger0" in tweak)
+check("tous minuteurs : champs numériques et clés dictionnaire désamorcés",
+      "ivar_getOffset" in tweak and "NSMutableDictionary" in tweak
+      and "86400" in tweak)
+check("tous minuteurs : programmation hors scheduler",
+      "scheduledRemoval" in tweak)
+check("tous minuteurs : diagnostic et libellé",
+      "retention" in settings_m and "lifetime" in settings_m
+      and "tous minuteurs de disparition" in settings_m
+      and "24 h et autres durées" in settings_m)
 
 # Réglages : appui long profil, 3 interrupteurs
 check("appui long 0,5 s", "minimumPressDuration = 0.5" in tweak)
