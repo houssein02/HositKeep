@@ -12,6 +12,12 @@ IMP method_getImplementation(Method method);
 const char *method_getTypeEncoding(Method method);
 IMP class_replaceMethod(Class cls, SEL name, IMP imp, const char *types);
 BOOL class_addMethod(Class cls, SEL name, IMP imp, const char *types);
+Class class_getSuperclass(Class cls);
+const char *class_getName(Class cls);
+Class *objc_copyClassList(unsigned int *outCount);
+Method *class_copyMethodList(Class cls, unsigned int *outCount);
+SEL method_getName(Method method);
+BOOL sel_isEqual(SEL lhs, SEL rhs);
 id objc_getAssociatedObject(id object, const void *key);
 void objc_setAssociatedObject(id object, const void *key, id value, unsigned long policy);
 #define OBJC_ASSOCIATION_RETAIN_NONATOMIC 1
