@@ -6,6 +6,7 @@ NS_ASSUME_NONNULL_BEGIN
 extern NSString *const HKPrefKeepEphemeralMessages;
 extern NSString *const HKPrefKeepViewOnceMedia;
 extern NSString *const HKPrefDisableScreenshotAlert;
+extern NSString *const HKPrefSafeMode;
 
 /// Posted (object = key) whenever a switch changes, so hooks update instantly.
 extern NSString *const HKPreferencesDidChangeNotification;
@@ -25,6 +26,10 @@ extern NSString *const HKPreferencesDidChangeNotification;
 - (BOOL)keepEphemeralMessages;
 - (BOOL)keepViewOnceMedia;
 - (BOOL)disableScreenshotAlert;
+/// Mode sûr (défaut activé) : hooks seulement après connexion
+/// (écran principal visible), classes exactes connues seulement,
+/// pas de balayage générique large des classes Direct.
+- (BOOL)safeMode;
 
 - (BOOL)boolForKey:(NSString *)key;
 - (void)setBool:(BOOL)value forKey:(NSString *)key;

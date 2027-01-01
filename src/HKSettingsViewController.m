@@ -170,6 +170,9 @@
         [HKSettingRow rowWithTitle:@"Sans alerte capture d'écran"
                           subtitle:@"Instagram n'envoie pas d'alerte quand tu fais une capture"
                                key:HKPrefDisableScreenshotAlert],
+        [HKSettingRow rowWithTitle:@"Mode sûr"
+                          subtitle:@"Activé (conseillé) : hooks seulement après connexion, classes connues seulement. Désactivé : balayage large, risque de fermeture"
+                               key:HKPrefSafeMode],
     ];
 
     self.diagnosticLines = [self buildDiagnosticLines];

@@ -27,6 +27,7 @@
 #import <objc/runtime.h>
 #import <stdlib.h>
 #import <string.h>
+#import <pthread.h>
 #import "HKPreferences.h"
 #import "HKSettingsViewController.h"
 
@@ -61,6 +62,11 @@ static Class HKClass(NSString *name) {
 // savoir quels hooks sont installés et lesquels ont réellement été
 // appelés, au lieu de deviner. Compteurs en mémoire seulement,
 // aucune donnée de conversation, aucun écrit disque.
+// État connexion : aucun hook Direct avant l'écran principal (barre
+// d'onglets visible). À la connexion, Instagram synchronise cache,
+// messages et session : avaler ou modifier ces appels ferme l'app.
+static BOOL hk_mainUISeen = NO;
+static BOOL hk_gateRetryRunning = NO;
 static long hk_activityApplicator = 0;
 static long hk_activitySwallowed = 0;
 static long hk_activityViewOnce = 0;
@@ -88,17 +94,27 @@ NSString *HKHookActivitySummary(void) {
         @"Classes clés absentes/pas encore chargées : %@\n"
         @"Applicators interceptés : %ld, suppressions/expirations avalées : %ld, "
         @"vue unique forcée rejouable : %ld, minuteurs refusés : %ld, "
-        @"suppressions MDCore avalées : %ld",
+        @"suppressions MDCore avalées : %ld\n"
+        @"Mode sûr : %@, écran principal vu (hooks après connexion) : %@",
         present.count ? [present componentsJoinedByString:@", "] : @"aucune",
         missing.count ? [missing componentsJoinedByString:@", "] : @"aucune",
         hk_activityApplicator, hk_activitySwallowed, hk_activityViewOnce,
-        hk_activitySetter, hk_activityMDCore];
+        hk_activitySetter, hk_activityMDCore,
+        [[HKPreferences sharedPreferences] safeMode] ? @"oui" : @"non",
+        hk_mainUISeen ? @"oui" : @"pas encore"];
 }
 
 // Registre des implémentations d'origine des classes découvertes par
 // balayage (voir HKScanDirectClasses) : une entrée par classe+sélecteur,
 // jamais partagée entre classes.
+// Cause probable de la fermeture à la connexion (Instagram déchiffré
+// propre, sans tweak ça fonctionne ; RyukGram déjà connecté s'ouvrait) :
+// ce dictionnaire était lu depuis les files de fond de synchro pendant
+// que les réessais du fil principal y écrivaient. NSMutableDictionary
+// n'est pas sûr entre threads : verrou autour de chaque accès.
 static NSMutableDictionary *hk_scanOriginals = nil;
+static pthread_mutex_t hk_scanLock = PTHREAD_MUTEX_INITIALIZER;
+
 
 static NSString *HKScanKey(Class cls, SEL sel) {
     return [NSString stringWithFormat:@"%@|%@",
@@ -107,21 +123,28 @@ static NSString *HKScanKey(Class cls, SEL sel) {
 
 static IMP HKScanOriginal(id self, SEL sel, BOOL classMethod) {
     Class cls = classMethod ? (Class)self : object_getClass(self);
-    while (cls) {
+    IMP found = NULL;
+    pthread_mutex_lock(&hk_scanLock);
+    while (cls && !found) {
         NSValue *value = hk_scanOriginals[HKScanKey(cls, sel)];
-        if (value) return (IMP)[value pointerValue];
+        if (value) found = (IMP)[value pointerValue];
         cls = class_getSuperclass(cls);
     }
-    return NULL;
+    pthread_mutex_unlock(&hk_scanLock);
+    return found;
 }
 
 // Hook une méthode seulement si elle est définie par la classe
 // elle-même (pas héritée) : évite de hooker toutes les sous-classes.
 static void HKSwizzleOwn(Class cls, SEL sel, IMP replacement, BOOL classMethod) {
     if (!cls || !sel || !replacement) return;
+    pthread_mutex_lock(&hk_scanLock);
     if (!hk_scanOriginals) hk_scanOriginals = [NSMutableDictionary dictionary];
     NSString *key = HKScanKey(cls, sel);
-    if (hk_scanOriginals[key]) return; // déjà installé, idempotent
+    if (hk_scanOriginals[key]) { // déjà installé, idempotent
+        pthread_mutex_unlock(&hk_scanLock);
+        return;
+    }
     Class target = classMethod ? object_getClass(cls) : cls;
     unsigned int count = 0;
     Method *methods = class_copyMethodList(target, &count);
@@ -129,13 +152,22 @@ static void HKSwizzleOwn(Class cls, SEL sel, IMP replacement, BOOL classMethod) 
     for (unsigned int i = 0; i < count; i++) {
         if (sel_isEqual(method_getName(methods[i]), sel)) { found = methods[i]; break; }
     }
-    if (!found) { free(methods); return; }
+    if (!found) {
+        free(methods);
+        pthread_mutex_unlock(&hk_scanLock);
+        return;
+    }
     IMP current = method_getImplementation(found);
     const char *types = method_getTypeEncoding(found);
-    if (!current || current == replacement) { free(methods); return; }
+    if (!current || current == replacement) {
+        free(methods);
+        pthread_mutex_unlock(&hk_scanLock);
+        return;
+    }
     IMP previous = class_replaceMethod(target, sel, replacement, types);
     hk_scanOriginals[key] = [NSValue valueWithPointer:(void *)(previous ?: current)];
     free(methods);
+    pthread_mutex_unlock(&hk_scanLock);
 }
 
 #pragma mark - 1. Messages éphémères / supprimés gardés
@@ -218,7 +250,7 @@ static NSInteger hk_scanViewMode(id self, SEL _cmd) {
 // Update, vidage de tout champ remove/delete/disappearing, retrait des
 // éléments Delete/Remove des tableaux modifiables.
 static void HKDefuseRec(id updates, NSInteger depth, NSMutableSet *seen) {
-    if (!updates || depth > 6) return;
+    if (!updates || depth > 4) return;
     if ([updates isKindOfClass:[NSString class]] ||
         [updates isKindOfClass:[NSNumber class]] ||
         [updates isKindOfClass:[NSDate class]]) return;
@@ -251,24 +283,9 @@ static void HKDefuseRec(id updates, NSInteger depth, NSMutableSet *seen) {
         return;
     }
     if ([updates isKindOfClass:[NSDictionary class]]) {
-        // Minuteur quelconque (après lecture, 24 h, autre durée) :
-        // les clés d'expiration/rétention d'un dictionnaire modifiable
-        // sont retirées, pas seulement les champs d'objets.
-        if ([updates isKindOfClass:[NSMutableDictionary class]]) {
-            for (id key in [NSArray arrayWithArray:
-                     [(NSDictionary *)updates allKeys]]) {
-                if (![key isKindOfClass:[NSString class]]) continue;
-                NSString *lower = [(NSString *)key lowercaseString];
-                if ([lower containsString:@"removemessage"] ||
-                    [lower containsString:@"deletemessage"] ||
-                    [lower containsString:@"expir"] ||
-                    [lower containsString:@"disappearing"] ||
-                    [lower containsString:@"retention"] ||
-                    [lower containsString:@"lifetime"] ||
-                    [lower containsString:@"timetolive"])
-                    [(NSMutableDictionary *)updates removeObjectForKey:key];
-            }
-        }
+        // Dictionnaires jamais modifiés : retirer des clés d'un
+        // dictionnaire partagé/observé pendant la synchro peut fermer
+        // l'app. Lecture seule, récursion dans les valeurs.
         for (id element in [(NSDictionary *)updates allValues])
             HKDefuseRec(element, depth + 1, seen);
         return;
@@ -281,6 +298,16 @@ static void HKDefuseRec(id updates, NSInteger depth, NSMutableSet *seen) {
         ![className containsString:@"Thread"] &&
         ![className containsString:@"Delta"] &&
         ![className containsString:@"Update"]) return;
+    // Objets Swift (Module.Classe ou _Tt…) jamais lus ni modifiés par
+    // ivars : weak/unowned/optionnels Swift ne sont pas des ivars ObjC,
+    // object_getIvar/object_setIvar dessus peut corrompre la mémoire.
+    // Instagram 460 est largement Swift, surtout pendant la synchro
+    // de connexion : c'est une cause probable de la fermeture.
+    if ([className containsString:@"."] ||
+        [className hasPrefix:@"_Tt"]) return;
+    // Mutation seulement dans les classes ObjC IG*/MDCore* connues.
+    BOOL mayMutate = [className hasPrefix:@"IG"] ||
+                     [className hasPrefix:@"MDCore"];
     Class cls = object_getClass(updates);
     while (cls && cls != [NSObject class]) {
         unsigned int count = 0;
@@ -311,32 +338,16 @@ static void HKDefuseRec(id updates, NSInteger depth, NSMutableSet *seen) {
                   [field containsString:@"seconds"] ||
                   [field containsString:@"hours"]));
             if (encoding[0] != '@') {
-                // Durée/date stockée en nombre (ex. 86400 pour 24 h) :
-                // repoussée très loin, mode/type remis à 0 (désactivé),
-                // booléen d'expiration remis à NO.
-                if (!expiryField) continue;
-                void *slot = (void *)((char *)(__bridge void *)updates +
-                                       ivar_getOffset(fields[i]));
-                BOOL modeField = [field containsString:@"mode"] ||
-                    [field containsString:@"type"] ||
-                    [field containsString:@"setting"];
-                switch (encoding[0]) {
-                    case 'd': *(double *)slot = modeField ? 0 : 4102444800.0; break;
-                    case 'f': *(float *)slot = modeField ? 0 : 4102444800.0f; break;
-                    case 'q': case 'l': *(long long *)slot = modeField ? 0 : 4102444800LL; break;
-                    case 'Q': case 'L': *(unsigned long long *)slot = modeField ? 0 : 4102444800ULL; break;
-                    case 'i': *(int *)slot = modeField ? 0 : 2147483647; break;
-                    case 'I': *(unsigned int *)slot = modeField ? 0 : 4102444800U; break;
-                    case 's': *(short *)slot = 0; break;
-                    case 'S': *(unsigned short *)slot = 0; break;
-                    case 'c': case 'B': *(char *)slot = 0; break;
-                    default: break;
-                }
+                // Champs numériques (durée 86400 pour 24 h, mode, dates
+                // en nombre) jamais écrits par offset mémoire : bitfields,
+                // champs Swift et lectures seules rendent ça dangereux.
+                // Les minuteurs sont bloqués par le scheduler et les
+                // setters, pas en réécrivant la mémoire des objets.
                 continue;
             }
             id value = object_getIvar(updates, fields[i]);
             if (!value) continue;
-            if (expiryField) {
+            if (expiryField && mayMutate) {
                 object_setIvarWithStrongDefault(updates, fields[i],
                     [value isKindOfClass:[NSArray class]] ? @[] : nil);
                 continue;
@@ -350,7 +361,13 @@ static void HKDefuseRec(id updates, NSInteger depth, NSMutableSet *seen) {
 
 static void HKDefuseThreadUpdates(id updates, NSInteger depth) {
     (void)depth;
-    HKDefuseRec(updates, 0, [NSMutableSet set]);
+    // Le désamorçage ne doit jamais faire fermer Instagram : en cas
+    // d'exception ObjC, on laisse l'update d'origine passer.
+    @try {
+        HKDefuseRec(updates, 0, [NSMutableSet set]);
+    } @catch (NSException *exception) {
+        (void)exception;
+    }
 }
 
 static void hk_apply1(id self, SEL _cmd, id updates) {
@@ -437,42 +454,84 @@ static BOOL HKNameSaysRetention(NSString *name) {
            [name containsString:@"messagetimer"];
 }
 
+static BOOL HKIsExactScheduler(id self) {
+    const char *raw = class_getName(object_getClass(self));
+    return raw && strcmp(raw,
+        "IGDirectCacheDisappearingMessagesExpirationScheduler") == 0;
+}
+static BOOL HKIsEventLogger(id self) {
+    const char *raw = class_getName(object_getClass(self));
+    return raw && strcmp(raw,
+        "IGDirectVisualMessageViewerEventLogger") == 0;
+}
+
 static BOOL HKShouldSwallow(id self, SEL sel) {
     NSString *name = [NSStringFromSelector(sel) lowercaseString];
     HKPreferences *prefs = [HKPreferences sharedPreferences];
+    BOOL safe = [prefs safeMode];
     if ([name containsString:@"screenshot"] && [prefs disableScreenshotAlert]) {
+        // Mode sûr : seule la classe exacte relevée en 460 est avalée.
+        if (safe && !HKIsEventLogger(self)) return NO;
         HK_ACTIVITY_INC(hk_activitySwallowed);
         return YES;
     }
     if ([name containsString:@"didendplayback"] && [prefs keepViewOnceMedia]) {
+        if (safe && !HKIsEventLogger(self)) return NO;
         HK_ACTIVITY_INC(hk_activitySwallowed);
         return YES;
     }
     if (![prefs keepEphemeralMessages] && ![prefs keepViewOnceMedia])
         return NO;
-    if ([name containsString:@"remove"] || [name containsString:@"delete"] ||
-        [name containsString:@"expire"] || [name containsString:@"expir"] ||
-        [name containsString:@"disappear"] || [name containsString:@"vanish"] ||
-        [name containsString:@"ephemeral"] || [name containsString:@"viewonce"] ||
-        HKNameSaysRetention(name) ||
-        [name containsString:@"schedule"] || [name containsString:@"register"] ||
-        [name containsString:@"start"] || [name containsString:@"begin"]) {
+    // Mode sûr : hors scheduler exact, aucun avalage générique. Avant,
+    // tout nom contenant remove/delete/expire/start/begin/register
+    // dans n'importe quelle classe Direct était avalé, y compris
+    // pendant la synchro de connexion : fermeture probable.
+    if (safe && !HKIsExactScheduler(self)) return NO;
+    BOOL removalName = [name containsString:@"removemessage"] ||
+        [name containsString:@"deletemessage"] ||
+        [name containsString:@"removeitem"] ||
+        [name containsString:@"deleteitem"] ||
+        [name containsString:@"expire"] ||
+        [name containsString:@"disappear"] ||
+        [name containsString:@"vanish"];
+    if (removalName) {
         HK_ACTIVITY_INC(hk_activitySwallowed);
         return YES;
     }
-    // Après lu : événement seen/read dans une classe d'expiration.
-    if (HKNameSaysAfterRead(name) || [name containsString:@"seen"] ||
-        [name containsString:@"viewed"]) {
-        const char *raw = class_getName(object_getClass(self));
-        NSString *classLower = raw
-            ? [[NSString stringWithUTF8String:raw] lowercaseString] : @"";
-        return [classLower containsString:@"disappearing"] ||
-               [classLower containsString:@"ephemeral"] ||
-               [classLower containsString:@"vanish"] ||
-               [classLower containsString:@"expir"] ||
-               HKNameSaysRetention(classLower);
+    // Actions du scheduler exact seulement (schedule/start/begin/
+    // register/seen…), jamais ces verbes génériques ailleurs.
+    if (HKIsExactScheduler(self) &&
+        ([name containsString:@"schedule"] ||
+         [name containsString:@"register"] ||
+         [name containsString:@"start"] ||
+         [name containsString:@"begin"] ||
+         [name containsString:@"timer"] ||
+         HKNameSaysRetention(name) ||
+         HKNameSaysAfterRead(name) ||
+         [name containsString:@"seen"] ||
+         [name containsString:@"viewed"])) {
+        HK_ACTIVITY_INC(hk_activitySwallowed);
+        return YES;
     }
     return NO;
+}
+static void hk_genericVoid0(id self, SEL _cmd) {
+    if (HKShouldSwallow(self, _cmd)) return;
+    IMP original = HKScanOriginal(self, _cmd, NO);
+    if (!original) original = HKScanOriginal(self, _cmd, YES);
+    if (original) ((void (*)(id, SEL))original)(self, _cmd);
+}
+static void hk_genericVoid1(id self, SEL _cmd, id a) {
+    if (HKShouldSwallow(self, _cmd)) return;
+    IMP original = HKScanOriginal(self, _cmd, NO);
+    if (!original) original = HKScanOriginal(self, _cmd, YES);
+    if (original) ((void (*)(id, SEL, id))original)(self, _cmd, a);
+}
+static void hk_genericVoid2(id self, SEL _cmd, id a, id b) {
+    if (HKShouldSwallow(self, _cmd)) return;
+    IMP original = HKScanOriginal(self, _cmd, NO);
+    if (!original) original = HKScanOriginal(self, _cmd, YES);
+    if (original) ((void (*)(id, SEL, id, id))original)(self, _cmd, a, b);
 }
 static void hk_genericVoid3(id self, SEL _cmd, id a, id b, id c) {
     if (HKShouldSwallow(self, _cmd)) return;
@@ -485,6 +544,24 @@ static void hk_genericVoid4(id self, SEL _cmd, id a, id b, id c, id d) {
     IMP original = HKScanOriginal(self, _cmd, NO);
     if (!original) original = HKScanOriginal(self, _cmd, YES);
     if (original) ((void (*)(id, SEL, id, id, id, id))original)(self, _cmd, a, b, c, d);
+}
+static id hk_genericId0(id self, SEL _cmd) {
+    if (HKShouldSwallow(self, _cmd)) return nil;
+    IMP original = HKScanOriginal(self, _cmd, NO);
+    if (!original) original = HKScanOriginal(self, _cmd, YES);
+    return original ? ((id (*)(id, SEL))original)(self, _cmd) : nil;
+}
+static id hk_genericId1(id self, SEL _cmd, id a) {
+    if (HKShouldSwallow(self, _cmd)) return nil;
+    IMP original = HKScanOriginal(self, _cmd, NO);
+    if (!original) original = HKScanOriginal(self, _cmd, YES);
+    return original ? ((id (*)(id, SEL, id))original)(self, _cmd, a) : nil;
+}
+static id hk_genericId2(id self, SEL _cmd, id a, id b) {
+    if (HKShouldSwallow(self, _cmd)) return nil;
+    IMP original = HKScanOriginal(self, _cmd, NO);
+    if (!original) original = HKScanOriginal(self, _cmd, YES);
+    return original ? ((id (*)(id, SEL, id, id))original)(self, _cmd, a, b) : nil;
 }
 static id hk_genericId3(id self, SEL _cmd, id a, id b, id c) {
     if (HKShouldSwallow(self, _cmd)) return nil;
@@ -500,6 +577,30 @@ static id hk_genericId4(id self, SEL _cmd, id a, id b, id c, id d) {
     if (!original) return nil;
     return ((id (*)(id, SEL, id, id, id, id))original)(self, _cmd, a, b, c, d);
 }
+static BOOL hk_genericBoolAction0(id self, SEL _cmd) {
+    if (HKShouldSwallow(self, _cmd)) return NO;
+    IMP original = HKScanOriginal(self, _cmd, NO);
+    if (!original) original = HKScanOriginal(self, _cmd, YES);
+    return original ? ((BOOL (*)(id, SEL))original)(self, _cmd) : NO;
+}
+static BOOL hk_genericBoolAction1(id self, SEL _cmd, id a) {
+    if (HKShouldSwallow(self, _cmd)) return NO;
+    IMP original = HKScanOriginal(self, _cmd, NO);
+    if (!original) original = HKScanOriginal(self, _cmd, YES);
+    return original ? ((BOOL (*)(id, SEL, id))original)(self, _cmd, a) : NO;
+}
+static BOOL hk_genericBoolAction2(id self, SEL _cmd, id a, id b) {
+    if (HKShouldSwallow(self, _cmd)) return NO;
+    IMP original = HKScanOriginal(self, _cmd, NO);
+    if (!original) original = HKScanOriginal(self, _cmd, YES);
+    return original ? ((BOOL (*)(id, SEL, id, id))original)(self, _cmd, a, b) : NO;
+}
+static BOOL hk_genericBoolAction3(id self, SEL _cmd, id a, id b, id c) {
+    if (HKShouldSwallow(self, _cmd)) return NO;
+    IMP original = HKScanOriginal(self, _cmd, NO);
+    if (!original) original = HKScanOriginal(self, _cmd, YES);
+    return original ? ((BOOL (*)(id, SEL, id, id, id))original)(self, _cmd, a, b, c) : NO;
+}
 static BOOL hk_genericBool4(id self, SEL _cmd, id a, id b, id c, id d) {
     if (HKShouldSwallow(self, _cmd)) return NO;
     IMP original = HKScanOriginal(self, _cmd, NO);
@@ -509,14 +610,16 @@ static BOOL hk_genericBool4(id self, SEL _cmd, id a, id b, id c, id d) {
 }
 static BOOL hk_genericBool0(id self, SEL _cmd) {
     HKPreferences *prefs = [HKPreferences sharedPreferences];
-    if ([prefs keepEphemeralMessages] || [prefs keepViewOnceMedia]) return NO;
+    if (![prefs safeMode] &&
+        ([prefs keepEphemeralMessages] || [prefs keepViewOnceMedia])) return NO;
     IMP original = HKScanOriginal(self, _cmd, NO);
     if (!original) original = HKScanOriginal(self, _cmd, YES);
     return original ? ((BOOL (*)(id, SEL))original)(self, _cmd) : NO;
 }
 static id hk_genericDate0(id self, SEL _cmd) {
     HKPreferences *prefs = [HKPreferences sharedPreferences];
-    if ([prefs keepEphemeralMessages] || [prefs keepViewOnceMedia])
+    if (![prefs safeMode] &&
+        ([prefs keepEphemeralMessages] || [prefs keepViewOnceMedia]))
         return [NSDate distantFuture];
     IMP original = HKScanOriginal(self, _cmd, NO);
     if (!original) original = HKScanOriginal(self, _cmd, YES);
@@ -524,7 +627,8 @@ static id hk_genericDate0(id self, SEL _cmd) {
 }
 static double hk_genericDouble0(id self, SEL _cmd) {
     HKPreferences *prefs = [HKPreferences sharedPreferences];
-    if ([prefs keepEphemeralMessages] || [prefs keepViewOnceMedia])
+    if (![prefs safeMode] &&
+        ([prefs keepEphemeralMessages] || [prefs keepViewOnceMedia]))
         return 4102444800.0; // 2100-01-01, expiration repoussée
     IMP original = HKScanOriginal(self, _cmd, NO);
     if (!original) original = HKScanOriginal(self, _cmd, YES);
@@ -532,7 +636,8 @@ static double hk_genericDouble0(id self, SEL _cmd) {
 }
 static float hk_genericFloat0(id self, SEL _cmd) {
     HKPreferences *prefs = [HKPreferences sharedPreferences];
-    if ([prefs keepEphemeralMessages] || [prefs keepViewOnceMedia])
+    if (![prefs safeMode] &&
+        ([prefs keepEphemeralMessages] || [prefs keepViewOnceMedia]))
         return 4102444800.0f;
     IMP original = HKScanOriginal(self, _cmd, NO);
     if (!original) original = HKScanOriginal(self, _cmd, YES);
@@ -540,7 +645,8 @@ static float hk_genericFloat0(id self, SEL _cmd) {
 }
 static NSInteger hk_genericInteger0(id self, SEL _cmd) {
     HKPreferences *prefs = [HKPreferences sharedPreferences];
-    if ([prefs keepEphemeralMessages] || [prefs keepViewOnceMedia])
+    if (![prefs safeMode] &&
+        ([prefs keepEphemeralMessages] || [prefs keepViewOnceMedia]))
         return 4102444800LL;
     IMP original = HKScanOriginal(self, _cmd, NO);
     if (!original) original = HKScanOriginal(self, _cmd, YES);
@@ -551,7 +657,8 @@ static NSInteger hk_genericInteger0(id self, SEL _cmd) {
 // 24 h, autre durée…) : 0 = désactivé, jamais une valeur inventée.
 static NSInteger hk_genericZeroInteger0(id self, SEL _cmd) {
     HKPreferences *prefs = [HKPreferences sharedPreferences];
-    if ([prefs keepEphemeralMessages] || [prefs keepViewOnceMedia])
+    if (![prefs safeMode] &&
+        ([prefs keepEphemeralMessages] || [prefs keepViewOnceMedia]))
         return 0;
     IMP original = HKScanOriginal(self, _cmd, NO);
     if (!original) original = HKScanOriginal(self, _cmd, YES);
@@ -564,7 +671,8 @@ static NSInteger hk_genericZeroInteger0(id self, SEL _cmd) {
 // désactive (nil, 0, NO) passe, pour ne pas casser l'arrêt du minuteur.
 static BOOL HKKeepTimerOff(void) {
     HKPreferences *prefs = [HKPreferences sharedPreferences];
-    return [prefs keepEphemeralMessages] || [prefs keepViewOnceMedia];
+    return ![prefs safeMode] &&
+        ([prefs keepEphemeralMessages] || [prefs keepViewOnceMedia]);
 }
 static void hk_setterId1(id self, SEL _cmd, id value) {
     if (HKKeepTimerOff() && value) { HK_ACTIVITY_INC(hk_activitySetter); return; }
@@ -610,8 +718,19 @@ static NSUInteger HKSelectorArity(NSString *name) {
     return arity;
 }
 
+static BOOL HKMethodArgsAreObjects(Method method, NSUInteger arity) {
+    for (NSUInteger i = 0; i < arity; i++) {
+        char *argRaw = method_copyArgumentType(method, (unsigned int)(2 + i));
+        char arg = argRaw ? argRaw[0] : 0;
+        free(argRaw);
+        if (arg != '@') return NO; // objet ou bloc seulement
+    }
+    return YES;
+}
+
 // Balaie les méthodes propres d'une classe et hooke celles qui disent
-// suppression / expiration / vue unique / capture, signature vérifiée.
+// suppression / expiration / vue unique / capture, signature vérifiée
+// (retour, nombre d'arguments ET types d'arguments objets).
 static void HKScanOwnMethods(Class cls, BOOL classMethod, NSString *classLower) {
     Class target = classMethod ? object_getClass(cls) : cls;
     unsigned int count = 0;
@@ -644,6 +763,7 @@ static void HKScanOwnMethods(Class cls, BOOL classMethod, NSString *classLower) 
         BOOL screenshot = [lower containsString:@"screenshot"];
         BOOL endPlayback = [lower containsString:@"didendplayback"];
         if (applicatorClass && arity >= 1 && arity <= 3 && ret == 'v' &&
+            HKMethodArgsAreObjects(methods[i], arity) &&
             [lower containsString:@"apply"] &&
             ([lower containsString:@"thread"] || [lower containsString:@"delta"] ||
              [lower containsString:@"update"])) {
@@ -656,9 +776,10 @@ static void HKScanOwnMethods(Class cls, BOOL classMethod, NSString *classLower) 
             ([lower containsString:@"ephemeral"] ||
              [lower containsString:@"disappear"] ||
              [lower containsString:@"vanish"] ||
-             [lower containsString:@"expir"] ||
              [lower containsString:@"viewonce"] ||
              HKNameSaysRetention(lower))) {
+            // Pas de "expir" nu ici : isExpired/hasExpired peut être
+            // un jeton de session, le forcer à NO casse la connexion.
             HKSwizzleOwn(cls, sel, (IMP)hk_genericBool0, classMethod);
             continue;
         }
@@ -699,7 +820,12 @@ static void HKScanOwnMethods(Class cls, BOOL classMethod, NSString *classLower) 
             [lower containsString:@"timetolive"] ||
             (schedulerClass && [lower isEqualToString:@"ttl"]);
         if (arity == 0 && expiryValue) {
-            if (ret == '@') HKSwizzleOwn(cls, sel, (IMP)hk_genericDate0, classMethod);
+            // Objet seulement si le nom dit date/deadline : un
+            // timestamp/duration objet peut être un NSNumber, lui
+            // rendre un NSDate ferme l'app (sélecteur inconnu).
+            if (ret == '@' && ([lower containsString:@"date"] ||
+                               [lower containsString:@"deadline"]))
+                HKSwizzleOwn(cls, sel, (IMP)hk_genericDate0, classMethod);
             else if (ret == 'd')
                 HKSwizzleOwn(cls, sel, (IMP)hk_genericDouble0, classMethod);
             else if (ret == 'f')
@@ -764,20 +890,36 @@ static void HKScanOwnMethods(Class cls, BOOL classMethod, NSString *classLower) 
              HKNameSaysRetention(lower) ||
              HKNameSaysAfterRead(lower));
         if ((removal || screenshot || schedulerAction || scheduledRemoval) &&
-            arity <= 4) {
-            if (ret == 'v')
-                HKSwizzleOwn(cls, sel,
-                    (arity == 4 ? (IMP)hk_genericVoid4 : (IMP)hk_genericVoid3),
-                    classMethod);
-            else if (ret == '@')
-                HKSwizzleOwn(cls, sel,
-                    (arity == 4 ? (IMP)hk_genericId4 : (IMP)hk_genericId3),
-                    classMethod);
-            else if (ret == 'B' || ret == 'c')
-                HKSwizzleOwn(cls, sel, (IMP)hk_genericBool4, classMethod);
+            arity <= 4 && HKMethodArgsAreObjects(methods[i], arity)) {
+            // Trampoline d'arité exacte : jamais d'argument lu en trop.
+            if (ret == 'v') {
+                IMP imp = arity == 0 ? (IMP)hk_genericVoid0
+                        : arity == 1 ? (IMP)hk_genericVoid1
+                        : arity == 2 ? (IMP)hk_genericVoid2
+                        : arity == 3 ? (IMP)hk_genericVoid3
+                                     : (IMP)hk_genericVoid4;
+                HKSwizzleOwn(cls, sel, imp, classMethod);
+            } else if (ret == '@') {
+                IMP imp = arity == 0 ? (IMP)hk_genericId0
+                        : arity == 1 ? (IMP)hk_genericId1
+                        : arity == 2 ? (IMP)hk_genericId2
+                        : arity == 3 ? (IMP)hk_genericId3
+                                     : (IMP)hk_genericId4;
+                HKSwizzleOwn(cls, sel, imp, classMethod);
+            } else if (ret == 'B' || ret == 'c') {
+                IMP imp = arity == 0 ? (IMP)hk_genericBoolAction0
+                        : arity == 1 ? (IMP)hk_genericBoolAction1
+                        : arity == 2 ? (IMP)hk_genericBoolAction2
+                        : arity == 3 ? (IMP)hk_genericBoolAction3
+                                     : (IMP)hk_genericBool4;
+                HKSwizzleOwn(cls, sel, imp, classMethod);
+            }
             continue;
         }
-        if (endPlayback && arity == 4 && ret == 'v') {
+        // didEndPlayback générique seulement si signature tout-objet ;
+        // la vraie signature 460 est hookée explicitement, types exacts.
+        if (endPlayback && arity == 4 && ret == 'v' &&
+            HKMethodArgsAreObjects(methods[i], arity)) {
             HKSwizzleOwn(cls, sel, (IMP)hk_genericVoid4, classMethod);
         }
     }
@@ -808,8 +950,18 @@ static void HKScanDirectClasses(void) {
         }
         if (!strstr(name, "Direct") && !strstr(name, "MDCore")) continue;
         NSString *classLower = [[NSString stringWithUTF8String:name] lowercaseString];
-        HKScanOwnMethods(classes[i], NO, classLower);
-        HKScanOwnMethods(classes[i], YES, classLower);
+        // Mode sûr (défaut) : balayage générique seulement sur les
+        // classes exactes relevées chez Hosit en 460. Les autres
+        // classes Direct ne reçoivent que les hooks explicites
+        // ci-dessous (sélecteurs réels connus).
+        BOOL safe = [[HKPreferences sharedPreferences] safeMode];
+        BOOL exactGeneric =
+            strcmp(name, "IGDirectCacheDisappearingMessagesExpirationScheduler") == 0 ||
+            strcmp(name, "IGDirectVisualMessageViewerEventLogger") == 0;
+        if (!safe || exactGeneric) {
+            HKScanOwnMethods(classes[i], NO, classLower);
+            HKScanOwnMethods(classes[i], YES, classLower);
+        }
         HKSwizzleOwn(classes[i], removeItem, (IMP)hk_scanRemove, YES);
         HKSwizzleOwn(classes[i], removeMessage, (IMP)hk_scanRemove, YES);
         if (strstr(name, "VisualMessage") ||
@@ -829,6 +981,29 @@ static void HKScanDirectClasses(void) {
         }
     }
     free(classes);
+}
+
+// EventLogger 460, signatures exactes : atIndex: est un NSInteger,
+// mediaCurrentTime: un double, forNavType: un entier. Les trampolines
+// génériques tout-id faussaient l'appel original (double en registre
+// flottant lu comme pointeur).
+static void hk_eventLoggerScreenshot(id self, SEL _cmd, id controller,
+                                     id message, NSInteger index) {
+    if ([[HKPreferences sharedPreferences] disableScreenshotAlert]) return;
+    IMP original = HKScanOriginal(self, _cmd, NO);
+    if (original)
+        ((void (*)(id, SEL, id, id, NSInteger))original)(
+            self, _cmd, controller, message, index);
+}
+static void hk_eventLoggerEndPlayback(id self, SEL _cmd, id controller,
+                                      id message, NSInteger index,
+                                      double mediaCurrentTime,
+                                      NSInteger navType) {
+    if ([[HKPreferences sharedPreferences] keepViewOnceMedia]) return;
+    IMP original = HKScanOriginal(self, _cmd, NO);
+    if (original)
+        ((void (*)(id, SEL, id, id, NSInteger, double, NSInteger))original)(
+            self, _cmd, controller, message, index, mediaCurrentTime, navType);
 }
 
 #pragma mark - 3. Sans alerte capture d'écran
@@ -865,8 +1040,10 @@ HK_SCREENSHOT_DETECT_HOOK(detectScreenshotReport)
 static IMP hk_orig_screenshotLoggerInit = NULL;
 __attribute__((ns_returns_retained))
 static id hk_screenshotLoggerInit(id self, SEL _cmd, id session, NSInteger entryPoint) {
-    if ([[HKPreferences sharedPreferences] disableScreenshotAlert]) return nil;
-    if (!hk_orig_screenshotLoggerInit) return nil;
+    // Jamais nil depuis un init : l'appelant peut ranger le résultat
+    // dans un tableau/dictionnaire et fermer l'app. La détection de
+    // capture est bloquée par les hooks didDetectScreenshot, pas ici.
+    if (!hk_orig_screenshotLoggerInit) return self;
     return ((id (*)(id, SEL, id, NSInteger))hk_orig_screenshotLoggerInit)(self, _cmd, session, entryPoint);
 }
 
@@ -874,8 +1051,7 @@ static id hk_screenshotLoggerInit(id self, SEL _cmd, id session, NSInteger entry
 static IMP hk_orig_screenshotObserverInit = NULL;
 __attribute__((ns_returns_retained))
 static id hk_screenshotObserverInit(id self, SEL _cmd, id controller) {
-    if ([[HKPreferences sharedPreferences] disableScreenshotAlert]) return nil;
-    if (!hk_orig_screenshotObserverInit) return nil;
+    if (!hk_orig_screenshotObserverInit) return self;
     return ((id (*)(id, SEL, id))hk_orig_screenshotObserverInit)(self, _cmd, controller);
 }
 
@@ -944,7 +1120,56 @@ static void hk_tabBarDidMoveToWindow(UIView *self, SEL _cmd) {
 
 #pragma mark - Démarrage
 
-static void HKInstallHooks(void) {
+// Écran principal visible = connecté. On cherche un bouton de barre
+// d'onglets dans les fenêtres (parcours borné). Tant qu'il n'est pas
+// là (écran de connexion, synchro initiale), aucun hook Direct,
+// applicator, scheduler ou générique n'est installé.
+static BOOL HKMainUIReady(void) {
+    if (hk_mainUISeen) return YES;
+    Class tabBarButton = HKClass(@"IGTabBarButton");
+    if (!tabBarButton) return NO;
+    NSMutableArray<UIView *> *stack = [NSMutableArray array];
+    for (UIWindowScene *scene in
+         [UIApplication sharedApplication].connectedScenes) {
+        if (![scene isKindOfClass:[UIWindowScene class]]) continue;
+        for (UIWindow *window in ((UIWindowScene *)scene).windows) {
+            [stack addObject:window];
+        }
+    }
+    NSUInteger visited = 0;
+    while (stack.count && visited < 4000) {
+        UIView *view = stack.lastObject;
+        [stack removeLastObject];
+        visited++;
+        if ([view isKindOfClass:tabBarButton]) {
+            hk_mainUISeen = YES;
+            return YES;
+        }
+        for (UIView *subview in view.subviews) [stack addObject:subview];
+    }
+    return NO;
+}
+
+static void HKInstallSettingsEntry(void) {
+    if (hk_settingsEntryInstalled) return;
+    Class tabBarButton = HKClass(@"IGTabBarButton");
+    if (!tabBarButton) return;
+    if (!class_getInstanceMethod(tabBarButton, @selector(hk_handleLongPress:))) {
+        Method didMove = class_getInstanceMethod(tabBarButton,
+                                                 @selector(didMoveToWindow));
+        class_addMethod(tabBarButton, @selector(hk_handleLongPress:),
+                        (IMP)hk_handleLongPress,
+                        didMove ? method_getTypeEncoding(didMove) : "v@:");
+    }
+    hk_settingsEntryInstalled =
+        HKSwizzle(tabBarButton, @selector(didMoveToWindow),
+                  (IMP)hk_tabBarDidMoveToWindow,
+                  &hk_orig_tabBarDidMoveToWindow, NO);
+}
+
+static BOOL HKInstallHooks(void) {
+    HKInstallSettingsEntry();
+    if (!HKMainUIReady()) return NO; // pas encore connecté : rien
     HKScanDirectClasses();
     HKSwizzle(HKClass(@"IGDirectRealtimeIrisThreadDelta"),
               @selector(removeItemWithMessageId:),
@@ -989,10 +1214,10 @@ static void HKInstallHooks(void) {
     // fin de lecture vue unique.
     HKSwizzleOwn(HKClass(@"IGDirectVisualMessageViewerEventLogger"),
         @selector(visualMessageViewerController:didDetectScreenshotForVisualMessage:atIndex:),
-        (IMP)hk_genericVoid3, NO);
+        (IMP)hk_eventLoggerScreenshot, NO);
     HKSwizzleOwn(HKClass(@"IGDirectVisualMessageViewerEventLogger"),
         @selector(visualMessageViewerController:didEndPlaybackForVisualMessage:atIndex:mediaCurrentTime:forNavType:),
-        (IMP)hk_genericVoid4, NO);
+        (IMP)hk_eventLoggerEndPlayback, NO);
     HKSwizzle(HKClass(@"IGDirectVisualMessageScreenshotSafetyLogger"),
               @selector(initWithUserSession:entryPoint:),
               (IMP)hk_screenshotLoggerInit, &hk_orig_screenshotLoggerInit, NO);
@@ -1015,50 +1240,15 @@ static void HKInstallHooks(void) {
     HKSwizzle(HKClass(@"IGDirectVisualMessageViewerController"), activeSel,
               (IMP)hk_visualMessageViewerActive, &hk_orig_visualMessageViewerActive, NO);
 
-    if (!hk_settingsEntryInstalled) {
-        Class tabBarButton = HKClass(@"IGTabBarButton");
-        if (tabBarButton) {
-            // Méthode d'appui long ajoutée à la classe, puis hook
-            // didMoveToWindow pour l'installer sur le bouton profil.
-            if (!class_getInstanceMethod(tabBarButton, @selector(hk_handleLongPress:))) {
-                class_addMethod(tabBarButton, @selector(hk_handleLongPress:),
-                                (IMP)hk_handleLongPress, "v@:@");
-            }
-            hk_settingsEntryInstalled =
-                HKSwizzle(tabBarButton, @selector(didMoveToWindow),
-                          (IMP)hk_tabBarDidMoveToWindow,
-                          &hk_orig_tabBarDidMoveToWindow, NO);
-        }
-    }
+    return YES;
 }
 
-// Constructeur de la dylib : le minimum vital. On installe les hooks
-// dont les classes sont déjà chargées, puis on réessaie une fois
-// l'application lancée pour les classes chargées plus tard. Aucune
-// lecture de réglages ni d'interface ici : rien qui puisse planter
-// le démarrage.
-__attribute__((constructor))
-static void HKConstructor(void) {
-    @autoreleasepool {
-        HKInstallHooks();
-        NSNotificationCenter *center = [NSNotificationCenter defaultCenter];
-        [center addObserverForName:UIApplicationDidFinishLaunchingNotification
-                            object:nil
-                             queue:nil
-                        usingBlock:^(NSNotification *note) {
-                            HKInstallHooks();
-                        }];
-        // Réessais : les classes Direct se chargent à la demande,
-        // souvent quand Hosit ouvre ses messages, bien après le
-        // lancement. Chaque retour au premier plan et quelques
-        // réessais uniques différés re-balaient les classes.
-        // Idempotent : rien n'est réinstallé deux fois.
-        [center addObserverForName:UIApplicationDidBecomeActiveNotification
-                            object:nil
-                             queue:nil
-                        usingBlock:^(NSNotification *note) {
-                            HKInstallHooks();
-                        }];
+// Attendre la connexion sans rien hooker : contrôle toutes les 5 s,
+// borné (10 min), puis réessais différés une fois connecté pour les
+// classes Direct chargées à l'ouverture des messages.
+static void HKRetryUntilMainUI(NSUInteger attempt) {
+    if (HKInstallHooks()) {
+        hk_gateRetryRunning = NO;
         for (NSNumber *delay in @[@2, @5, @15, @45]) {
             dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
                                          (int64_t)(delay.doubleValue * NSEC_PER_SEC)),
@@ -1066,5 +1256,47 @@ static void HKConstructor(void) {
                                HKInstallHooks();
                            });
         }
+        return;
+    }
+    if (attempt >= 120) { hk_gateRetryRunning = NO; return; }
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
+                                 (int64_t)(5 * NSEC_PER_SEC)),
+                   dispatch_get_main_queue(), ^{
+                       HKRetryUntilMainUI(attempt + 1);
+                   });
+}
+static void HKStartGateRetry(void) {
+    if (hk_gateRetryRunning || hk_mainUISeen) {
+        HKInstallHooks();
+        return;
+    }
+    hk_gateRetryRunning = YES;
+    HKRetryUntilMainUI(0);
+}
+
+// Constructeur de la dylib : observateurs seulement. Avant, les hooks
+// étaient installés ici et à DidFinishLaunching, donc actifs pendant
+// l'écran de connexion et la synchro initiale d'un Instagram propre :
+// fermeture à la connexion chez Hosit, alors que RyukGram déjà
+// connecté s'ouvrait. Maintenant : rien avant l'écran principal.
+__attribute__((constructor))
+static void HKConstructor(void) {
+    @autoreleasepool {
+        NSNotificationCenter *center = [NSNotificationCenter defaultCenter];
+        [center addObserverForName:UIApplicationDidFinishLaunchingNotification
+                            object:nil
+                             queue:nil
+                        usingBlock:^(NSNotification *note) {
+                            HKStartGateRetry();
+                        }];
+        // Retour au premier plan : si connecté, re-balayer pour les
+        // classes Direct chargées à l'ouverture des messages.
+        // Idempotent : rien n'est réinstallé deux fois.
+        [center addObserverForName:UIApplicationDidBecomeActiveNotification
+                            object:nil
+                             queue:nil
+                        usingBlock:^(NSNotification *note) {
+                            HKStartGateRetry();
+                        }];
     }
 }
