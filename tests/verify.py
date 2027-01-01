@@ -229,6 +229,32 @@ check("init capture ne retourne jamais nil",
 check("getter date seulement date/deadline, bool sans expir nu",
       'containsString:@"deadline"' in tweak)
 
+# Vraies méthodes Instagram 460 du diagnostic de Hosit : applicators
+# 92, suppressions/minuteurs avalés 0, scheduler sans méthode mot-clé.
+for cls in ["IGDirectAfterViewDisappearingMessageSeenTracker",
+            "IGDirectEphemeralMessageMetadata", "IGDirectCache"]:
+    check(f"classe exacte 460 {cls}", cls in tweak)
+for sel in ["sendDisappearingMessagesAfterViewSeenState",
+            "purgeExpiredDisappearingMessages",
+            "earliestExpiringDisappearingMessages",
+            "hasExpired", "afterSendExpiryDate", "afterViewExpiryDate",
+            "afterViewExpiryDurationInSeconds"]:
+    check(f"sélecteur exact 460 {sel}", sel in tweak)
+check("hooks exacts 460 installés après connexion",
+      tweak.count("HKInstallExact460Hooks();") == 1
+      and tweak.index("if (!HKMainUIReady()) return NO")
+          < tweak.index("HKInstallExact460Hooks();"))
+check("hooks exacts 460 signature stricte méthode propre",
+      "HKOwnMethod" in tweak and "HKInstallExact0" in tweak
+      and "method_copyReturnType" in tweak)
+check("métadonnées 460 jamais expirées dates repoussées",
+      "hk_exactHasExpired" in tweak and "hk_exactExpiryDate" in tweak
+      and "[NSDate distantFuture]" in tweak and "4102444800" in tweak)
+check("compteurs diagnostic avalages et minuteurs exacts",
+      "hk_exactSwallowVoid0" in tweak
+      and tweak.count("HK_ACTIVITY_INC(hk_activitySwallowed)") >= 3
+      and tweak.count("HK_ACTIVITY_INC(hk_activitySetter)") >= 3)
+
 # Réglages : appui long profil, interrupteurs
 check("appui long 0,5 s", "minimumPressDuration = 0.5" in tweak)
 check("bouton profil détecté", 'containsString:@"profile"' in tweak)
