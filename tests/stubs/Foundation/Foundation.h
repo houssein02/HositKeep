@@ -35,6 +35,8 @@ void dispatch_after(dispatch_time_t when, dispatch_queue_t queue, dispatch_block
 @interface NSObject <NSObject>
 + (Class)class;
 - (BOOL)isKindOfClass:(Class)c;
+- (BOOL)respondsToSelector:(SEL)s;
+- (id)valueForKey:(NSString *)k;
 + (instancetype)alloc;
 - (instancetype)init;
 + (instancetype)new;
@@ -44,6 +46,7 @@ void dispatch_after(dispatch_time_t when, dispatch_queue_t queue, dispatch_block
 + (instancetype)stringWithFormat:(NSString *)format, ...;
 - (BOOL)isEqualToString:(NSString *)s;
 - (BOOL)containsString:(NSString *)s;
+- (NSInteger)compare:(NSString *)s;
 @property (readonly) const char *UTF8String;
 @end
 @interface NSNumber : NSObject
@@ -60,12 +63,17 @@ void dispatch_after(dispatch_time_t when, dispatch_queue_t queue, dispatch_block
 - (ObjectType)objectAtIndexedSubscript:(NSUInteger)i;
 - (NSUInteger)countByEnumeratingWithState:(void *)s objects:(id *)buf count:(NSUInteger)n;
 + (instancetype)arrayWithObjects:(const id *)objects count:(NSUInteger)count;
+- (NSString *)componentsJoinedByString:(NSString *)sep;
+- (NSArray *)sortedArrayUsingSelector:(SEL)s;
 @end
 @interface NSMutableArray<ObjectType> : NSArray<ObjectType>
++ (instancetype)array;
+- (void)addObject:(ObjectType)o;
 @end
 @interface NSDictionary<KeyType, ObjectType> : NSObject
 + (instancetype)dictionaryWithObjects:(const id *)objects forKeys:(const id *)keys count:(NSUInteger)count;
 - (ObjectType)objectForKeyedSubscript:(KeyType)key;
+- (NSArray *)allValues;
 @end
 @interface NSMutableDictionary<KeyType, ObjectType> : NSDictionary<KeyType, ObjectType>
 + (instancetype)dictionary;
@@ -104,4 +112,5 @@ typedef struct objc_selector *SEL;
 SEL sel_registerName(const char *);
 NSString *NSStringFromClass(Class cls);
 NSString *NSStringFromSelector(SEL sel);
+SEL NSSelectorFromString(NSString *s);
 #endif
