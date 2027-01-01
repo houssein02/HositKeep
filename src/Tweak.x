@@ -23,6 +23,8 @@
 
 #import <UIKit/UIKit.h>
 #import <objc/runtime.h>
+#import <stdlib.h>
+#import <string.h>
 #import "HKPreferences.h"
 #import "HKSettingsViewController.h"
 
@@ -50,6 +52,49 @@ static BOOL HKSwizzle(Class cls, SEL sel, IMP replacement, IMP *original,
 
 static Class HKClass(NSString *name) {
     return objc_getClass(name.UTF8String);
+}
+
+// Registre des implémentations d'origine des classes découvertes par
+// balayage (voir HKScanDirectClasses) : une entrée par classe+sélecteur,
+// jamais partagée entre classes.
+static NSMutableDictionary *hk_scanOriginals = nil;
+
+static NSString *HKScanKey(Class cls, SEL sel) {
+    return [NSString stringWithFormat:@"%@|%@",
+            NSStringFromClass(cls), NSStringFromSelector(sel)];
+}
+
+static IMP HKScanOriginal(id self, SEL sel, BOOL classMethod) {
+    Class cls = classMethod ? (Class)self : object_getClass(self);
+    while (cls) {
+        NSValue *value = hk_scanOriginals[HKScanKey(cls, sel)];
+        if (value) return (IMP)[value pointerValue];
+        cls = class_getSuperclass(cls);
+    }
+    return NULL;
+}
+
+// Hook une méthode seulement si elle est définie par la classe
+// elle-même (pas héritée) : évite de hooker toutes les sous-classes.
+static void HKSwizzleOwn(Class cls, SEL sel, IMP replacement, BOOL classMethod) {
+    if (!cls || !sel || !replacement) return;
+    if (!hk_scanOriginals) hk_scanOriginals = [NSMutableDictionary dictionary];
+    NSString *key = HKScanKey(cls, sel);
+    if (hk_scanOriginals[key]) return; // déjà installé, idempotent
+    Class target = classMethod ? object_getClass(cls) : cls;
+    unsigned int count = 0;
+    Method *methods = class_copyMethodList(target, &count);
+    Method found = NULL;
+    for (unsigned int i = 0; i < count; i++) {
+        if (sel_isEqual(method_getName(methods[i]), sel)) { found = methods[i]; break; }
+    }
+    if (!found) { free(methods); return; }
+    IMP current = method_getImplementation(found);
+    const char *types = method_getTypeEncoding(found);
+    if (!current || current == replacement) { free(methods); return; }
+    IMP previous = class_replaceMethod(target, sel, replacement, types);
+    hk_scanOriginals[key] = [NSValue valueWithPointer:(void *)(previous ?: current)];
+    free(methods);
 }
 
 #pragma mark - 1. Messages éphémères / supprimés gardés
@@ -90,6 +135,55 @@ static NSInteger hk_viewMode(id self, SEL _cmd) {
         return 1;
     }
     return mode;
+}
+
+// Versions "balayage" des trois hooks ci-dessus, pour les classes
+// Direct chargées tardivement ou renommées : mêmes sélecteurs réels
+// relevés dans SCInsta (removeItemWithMessageId:,
+// removeMessageWithMessageId:, viewMode), implémentation d'origine
+// retrouvée par classe dans le registre.
+static id hk_scanRemove(id self, SEL _cmd, id messageId) {
+    if ([[HKPreferences sharedPreferences] keepEphemeralMessages]) {
+        messageId = nil;
+    }
+    IMP original = HKScanOriginal(self, _cmd, YES);
+    if (!original) return nil;
+    return ((id (*)(id, SEL, id))original)(self, _cmd, messageId);
+}
+
+static NSInteger hk_scanViewMode(id self, SEL _cmd) {
+    IMP original = HKScanOriginal(self, _cmd, NO);
+    NSInteger mode = original
+        ? ((NSInteger (*)(id, SEL))original)(self, _cmd) : 0;
+    if (mode == 0 && [[HKPreferences sharedPreferences] keepViewOnceMedia]) {
+        return 1;
+    }
+    return mode;
+}
+
+// Cause probable de l'échec chez Hosit : les classes Direct
+// d'Instagram sont chargées à la demande, après le lancement. Les
+// hooks posés au constructeur et à DidFinishLaunching ne les
+// trouvaient pas encore, donc rien n'était hooké. On balaie donc les
+// classes déjà chargées à chaque réessai, et on hooke toute classe
+// Direct qui définit elle-même un des sélecteurs réels ci-dessus.
+static void HKScanDirectClasses(void) {
+    unsigned int count = 0;
+    Class *classes = objc_copyClassList(&count);
+    if (!classes) return;
+    SEL removeItem = @selector(removeItemWithMessageId:);
+    SEL removeMessage = @selector(removeMessageWithMessageId:);
+    SEL viewMode = @selector(viewMode);
+    for (unsigned int i = 0; i < count; i++) {
+        const char *name = class_getName(classes[i]);
+        if (!name || !strstr(name, "Direct")) continue;
+        HKSwizzleOwn(classes[i], removeItem, (IMP)hk_scanRemove, YES);
+        HKSwizzleOwn(classes[i], removeMessage, (IMP)hk_scanRemove, YES);
+        if (strstr(name, "VisualMessage")) {
+            HKSwizzleOwn(classes[i], viewMode, (IMP)hk_scanViewMode, NO);
+        }
+    }
+    free(classes);
 }
 
 #pragma mark - 3. Sans alerte capture d'écran
@@ -206,6 +300,7 @@ static void hk_tabBarDidMoveToWindow(UIView *self, SEL _cmd) {
 #pragma mark - Démarrage
 
 static void HKInstallHooks(void) {
+    HKScanDirectClasses();
     HKSwizzle(HKClass(@"IGDirectRealtimeIrisThreadDelta"),
               @selector(removeItemWithMessageId:),
               (IMP)hk_removeItemWithMessageId,
@@ -280,12 +375,30 @@ __attribute__((constructor))
 static void HKConstructor(void) {
     @autoreleasepool {
         HKInstallHooks();
-        [[NSNotificationCenter defaultCenter]
-            addObserverForName:UIApplicationDidFinishLaunchingNotification
-                        object:nil
-                         queue:nil
-                    usingBlock:^(NSNotification *note) {
-                        HKInstallHooks();
-                    }];
+        NSNotificationCenter *center = [NSNotificationCenter defaultCenter];
+        [center addObserverForName:UIApplicationDidFinishLaunchingNotification
+                            object:nil
+                             queue:nil
+                        usingBlock:^(NSNotification *note) {
+                            HKInstallHooks();
+                        }];
+        // Réessais : les classes Direct se chargent à la demande,
+        // souvent quand Hosit ouvre ses messages, bien après le
+        // lancement. Chaque retour au premier plan et quelques
+        // réessais uniques différés re-balaient les classes.
+        // Idempotent : rien n'est réinstallé deux fois.
+        [center addObserverForName:UIApplicationDidBecomeActiveNotification
+                            object:nil
+                             queue:nil
+                        usingBlock:^(NSNotification *note) {
+                            HKInstallHooks();
+                        }];
+        for (NSNumber *delay in @[@2, @5, @15, @45]) {
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
+                                         (int64_t)(delay.doubleValue * NSEC_PER_SEC)),
+                           dispatch_get_main_queue(), ^{
+                               HKInstallHooks();
+                           });
+        }
     }
 }
