@@ -14,4 +14,9 @@ NS_ASSUME_NONNULL_BEGIN
 
 @end
 
+/// État des hooks HositKeep (principe "Hook Status" des tweaks
+/// WhatsApp publics) : classes clés présentes et nombre d'appels
+/// réellement interceptés, sans aucune donnée de conversation.
+NSString *HKHookActivitySummary(void);
+
 NS_ASSUME_NONNULL_END

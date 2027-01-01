@@ -126,6 +126,9 @@
     if (classes) free(classes);
     NSArray<NSString *> *sorted = [lines sortedArrayUsingSelector:@selector(compare:)];
     NSMutableArray<NSString *> *result = [NSMutableArray array];
+    // État des hooks d'abord : classes clés présentes et appels
+    // réellement interceptés, sans donnée de conversation.
+    [result addObject:HKHookActivitySummary()];
     [result addObject:[NSString stringWithFormat:
         @"%lu classes utiles — bouton Copier en haut à gauche, colle le texte dans le chat",
         (unsigned long)sorted.count]];

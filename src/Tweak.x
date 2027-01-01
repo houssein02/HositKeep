@@ -56,6 +56,45 @@ static Class HKClass(NSString *name) {
     return objc_getClass(name.UTF8String);
 }
 
+// Principe transposé des tweaks WhatsApp publics (WAImmortal
+// "Hook Status", Watusi mis à jour à chaque version WhatsApp) :
+// savoir quels hooks sont installés et lesquels ont réellement été
+// appelés, au lieu de deviner. Compteurs en mémoire seulement,
+// aucune donnée de conversation, aucun écrit disque.
+static long hk_activityApplicator = 0;
+static long hk_activitySwallowed = 0;
+static long hk_activityViewOnce = 0;
+static long hk_activitySetter = 0;
+static long hk_activityMDCore = 0;
+#define HK_ACTIVITY_INC(counter) __sync_add_and_fetch(&(counter), 1)
+
+NSString *HKHookActivitySummary(void) {
+    NSArray<NSString *> *keyClasses = @[
+        @"IGDirectCacheDisappearingMessagesExpirationScheduler",
+        @"IGDirectRealtimeIrisDeltaApplicator",
+        @"IGDirectQuickSyncDeltaApplicator",
+        @"IGDirectVisualMessageViewerEventLogger",
+        @"IGDirectVisualMessage",
+        @"MDCoreDelta",
+    ];
+    NSMutableArray<NSString *> *present = [NSMutableArray array];
+    NSMutableArray<NSString *> *missing = [NSMutableArray array];
+    for (NSString *name in keyClasses) {
+        [(HKClass(name) ? present : missing) addObject:name];
+    }
+    return [NSString stringWithFormat:
+        @"État des hooks (depuis l'ouverture d'Instagram)\n"
+        @"Classes clés présentes : %@\n"
+        @"Classes clés absentes/pas encore chargées : %@\n"
+        @"Applicators interceptés : %ld, suppressions/expirations avalées : %ld, "
+        @"vue unique forcée rejouable : %ld, minuteurs refusés : %ld, "
+        @"suppressions MDCore avalées : %ld",
+        present.count ? [present componentsJoinedByString:@", "] : @"aucune",
+        missing.count ? [missing componentsJoinedByString:@", "] : @"aucune",
+        hk_activityApplicator, hk_activitySwallowed, hk_activityViewOnce,
+        hk_activitySetter, hk_activityMDCore];
+}
+
 // Registre des implémentations d'origine des classes découvertes par
 // balayage (voir HKScanDirectClasses) : une entrée par classe+sélecteur,
 // jamais partagée entre classes.
@@ -134,6 +173,7 @@ static NSInteger hk_viewMode(id self, SEL _cmd) {
     NSInteger mode = hk_orig_viewMode
         ? ((NSInteger (*)(id, SEL))hk_orig_viewMode)(self, _cmd) : 0;
     if (mode == 0 && [[HKPreferences sharedPreferences] keepViewOnceMedia]) {
+        HK_ACTIVITY_INC(hk_activityViewOnce);
         return 1;
     }
     return mode;
@@ -158,6 +198,7 @@ static NSInteger hk_scanViewMode(id self, SEL _cmd) {
     NSInteger mode = original
         ? ((NSInteger (*)(id, SEL))original)(self, _cmd) : 0;
     if (mode == 0 && [[HKPreferences sharedPreferences] keepViewOnceMedia]) {
+        HK_ACTIVITY_INC(hk_activityViewOnce);
         return 1;
     }
     return mode;
@@ -313,20 +354,26 @@ static void HKDefuseThreadUpdates(id updates, NSInteger depth) {
 }
 
 static void hk_apply1(id self, SEL _cmd, id updates) {
-    if ([[HKPreferences sharedPreferences] keepEphemeralMessages])
+    if ([[HKPreferences sharedPreferences] keepEphemeralMessages]) {
+        HK_ACTIVITY_INC(hk_activityApplicator);
         HKDefuseThreadUpdates(updates, 0);
+    }
     IMP original = HKScanOriginal(self, _cmd, NO);
     if (original) ((void (*)(id, SEL, id))original)(self, _cmd, updates);
 }
 static void hk_apply2(id self, SEL _cmd, id updates, id second) {
-    if ([[HKPreferences sharedPreferences] keepEphemeralMessages])
+    if ([[HKPreferences sharedPreferences] keepEphemeralMessages]) {
+        HK_ACTIVITY_INC(hk_activityApplicator);
         HKDefuseThreadUpdates(updates, 0);
+    }
     IMP original = HKScanOriginal(self, _cmd, NO);
     if (original) ((void (*)(id, SEL, id, id))original)(self, _cmd, updates, second);
 }
 static void hk_apply3(id self, SEL _cmd, id updates, id second, id third) {
-    if ([[HKPreferences sharedPreferences] keepEphemeralMessages])
+    if ([[HKPreferences sharedPreferences] keepEphemeralMessages]) {
+        HK_ACTIVITY_INC(hk_activityApplicator);
         HKDefuseThreadUpdates(updates, 0);
+    }
     IMP original = HKScanOriginal(self, _cmd, NO);
     if (original) ((void (*)(id, SEL, id, id, id))original)(self, _cmd, updates, second, third);
 }
@@ -335,6 +382,7 @@ static void hk_mdCoreMatch(id self, SEL _cmd, id addMessage, id deleteThread,
     IMP original = HKScanOriginal(self, _cmd, NO);
     if (!original) return;
     if ([[HKPreferences sharedPreferences] keepEphemeralMessages] && deleteMessage) {
+        HK_ACTIVITY_INC(hk_activityMDCore);
         void (^swallow)(id) = ^(id delta) { (void)delta; };
         ((void (*)(id, SEL, id, id, id, id, id))original)(
             self, _cmd, addMessage, deleteThread, createReaction, swallow, deleteReaction);
@@ -392,10 +440,14 @@ static BOOL HKNameSaysRetention(NSString *name) {
 static BOOL HKShouldSwallow(id self, SEL sel) {
     NSString *name = [NSStringFromSelector(sel) lowercaseString];
     HKPreferences *prefs = [HKPreferences sharedPreferences];
-    if ([name containsString:@"screenshot"] && [prefs disableScreenshotAlert])
+    if ([name containsString:@"screenshot"] && [prefs disableScreenshotAlert]) {
+        HK_ACTIVITY_INC(hk_activitySwallowed);
         return YES;
-    if ([name containsString:@"didendplayback"] && [prefs keepViewOnceMedia])
+    }
+    if ([name containsString:@"didendplayback"] && [prefs keepViewOnceMedia]) {
+        HK_ACTIVITY_INC(hk_activitySwallowed);
         return YES;
+    }
     if (![prefs keepEphemeralMessages] && ![prefs keepViewOnceMedia])
         return NO;
     if ([name containsString:@"remove"] || [name containsString:@"delete"] ||
@@ -404,8 +456,10 @@ static BOOL HKShouldSwallow(id self, SEL sel) {
         [name containsString:@"ephemeral"] || [name containsString:@"viewonce"] ||
         HKNameSaysRetention(name) ||
         [name containsString:@"schedule"] || [name containsString:@"register"] ||
-        [name containsString:@"start"] || [name containsString:@"begin"])
+        [name containsString:@"start"] || [name containsString:@"begin"]) {
+        HK_ACTIVITY_INC(hk_activitySwallowed);
         return YES;
+    }
     // Après lu : événement seen/read dans une classe d'expiration.
     if (HKNameSaysAfterRead(name) || [name containsString:@"seen"] ||
         [name containsString:@"viewed"]) {
@@ -513,37 +567,37 @@ static BOOL HKKeepTimerOff(void) {
     return [prefs keepEphemeralMessages] || [prefs keepViewOnceMedia];
 }
 static void hk_setterId1(id self, SEL _cmd, id value) {
-    if (HKKeepTimerOff() && value) return;
+    if (HKKeepTimerOff() && value) { HK_ACTIVITY_INC(hk_activitySetter); return; }
     IMP original = HKScanOriginal(self, _cmd, NO);
     if (!original) original = HKScanOriginal(self, _cmd, YES);
     if (original) ((void (*)(id, SEL, id))original)(self, _cmd, value);
 }
 static void hk_setterDouble1(id self, SEL _cmd, double value) {
-    if (HKKeepTimerOff() && value > 0) return;
+    if (HKKeepTimerOff() && value > 0) { HK_ACTIVITY_INC(hk_activitySetter); return; }
     IMP original = HKScanOriginal(self, _cmd, NO);
     if (!original) original = HKScanOriginal(self, _cmd, YES);
     if (original) ((void (*)(id, SEL, double))original)(self, _cmd, value);
 }
 static void hk_setterFloat1(id self, SEL _cmd, float value) {
-    if (HKKeepTimerOff() && value > 0) return;
+    if (HKKeepTimerOff() && value > 0) { HK_ACTIVITY_INC(hk_activitySetter); return; }
     IMP original = HKScanOriginal(self, _cmd, NO);
     if (!original) original = HKScanOriginal(self, _cmd, YES);
     if (original) ((void (*)(id, SEL, float))original)(self, _cmd, value);
 }
 static void hk_setterInt1(id self, SEL _cmd, int value) {
-    if (HKKeepTimerOff() && value > 0) return;
+    if (HKKeepTimerOff() && value > 0) { HK_ACTIVITY_INC(hk_activitySetter); return; }
     IMP original = HKScanOriginal(self, _cmd, NO);
     if (!original) original = HKScanOriginal(self, _cmd, YES);
     if (original) ((void (*)(id, SEL, int))original)(self, _cmd, value);
 }
 static void hk_setterInteger1(id self, SEL _cmd, NSInteger value) {
-    if (HKKeepTimerOff() && value > 0) return;
+    if (HKKeepTimerOff() && value > 0) { HK_ACTIVITY_INC(hk_activitySetter); return; }
     IMP original = HKScanOriginal(self, _cmd, NO);
     if (!original) original = HKScanOriginal(self, _cmd, YES);
     if (original) ((void (*)(id, SEL, NSInteger))original)(self, _cmd, value);
 }
 static void hk_setterBool1(id self, SEL _cmd, BOOL value) {
-    if (HKKeepTimerOff() && value) return;
+    if (HKKeepTimerOff() && value) { HK_ACTIVITY_INC(hk_activitySetter); return; }
     IMP original = HKScanOriginal(self, _cmd, NO);
     if (!original) original = HKScanOriginal(self, _cmd, YES);
     if (original) ((void (*)(id, SEL, BOOL))original)(self, _cmd, value);
@@ -713,11 +767,11 @@ static void HKScanOwnMethods(Class cls, BOOL classMethod, NSString *classLower) 
             arity <= 4) {
             if (ret == 'v')
                 HKSwizzleOwn(cls, sel,
-                    (IMP)(arity == 4 ? hk_genericVoid4 : hk_genericVoid3),
+                    (arity == 4 ? (IMP)hk_genericVoid4 : (IMP)hk_genericVoid3),
                     classMethod);
             else if (ret == '@')
                 HKSwizzleOwn(cls, sel,
-                    (IMP)(arity == 4 ? hk_genericId4 : hk_genericId3),
+                    (arity == 4 ? (IMP)hk_genericId4 : (IMP)hk_genericId3),
                     classMethod);
             else if (ret == 'B' || ret == 'c')
                 HKSwizzleOwn(cls, sel, (IMP)hk_genericBool4, classMethod);
