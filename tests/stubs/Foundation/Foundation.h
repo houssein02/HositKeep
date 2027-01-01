@@ -46,6 +46,10 @@ void dispatch_after(dispatch_time_t when, dispatch_queue_t queue, dispatch_block
 + (instancetype)stringWithFormat:(NSString *)format, ...;
 - (BOOL)isEqualToString:(NSString *)s;
 - (BOOL)containsString:(NSString *)s;
+- (NSString *)lowercaseString;
+@property (readonly) NSUInteger length;
+- (unsigned short)characterAtIndex:(NSUInteger)i;
+- (BOOL)hasPrefix:(NSString *)s;
 - (NSInteger)compare:(NSString *)s;
 @property (readonly) const char *UTF8String;
 @end
@@ -63,17 +67,20 @@ void dispatch_after(dispatch_time_t when, dispatch_queue_t queue, dispatch_block
 - (ObjectType)objectAtIndexedSubscript:(NSUInteger)i;
 - (NSUInteger)countByEnumeratingWithState:(void *)s objects:(id *)buf count:(NSUInteger)n;
 + (instancetype)arrayWithObjects:(const id *)objects count:(NSUInteger)count;
++ (instancetype)arrayWithArray:(NSArray *)a;
 - (NSString *)componentsJoinedByString:(NSString *)sep;
 - (NSArray *)sortedArrayUsingSelector:(SEL)s;
 @end
 @interface NSMutableArray<ObjectType> : NSArray<ObjectType>
 + (instancetype)array;
 - (void)addObject:(ObjectType)o;
+- (void)removeObject:(ObjectType)o;
 @end
 @interface NSDictionary<KeyType, ObjectType> : NSObject
 + (instancetype)dictionaryWithObjects:(const id *)objects forKeys:(const id *)keys count:(NSUInteger)count;
 - (ObjectType)objectForKeyedSubscript:(KeyType)key;
 - (NSArray *)allValues;
+- (NSArray *)allKeys;
 @end
 @interface NSMutableDictionary<KeyType, ObjectType> : NSDictionary<KeyType, ObjectType>
 + (instancetype)dictionary;
@@ -82,6 +89,14 @@ void dispatch_after(dispatch_time_t when, dispatch_queue_t queue, dispatch_block
 @interface NSSet<ObjectType> : NSObject
 @property (readonly) NSUInteger count;
 - (NSUInteger)countByEnumeratingWithState:(void *)s objects:(id *)buf count:(NSUInteger)n;
+@end
+@interface NSMutableSet<ObjectType> : NSSet<ObjectType>
++ (instancetype)set;
+- (void)addObject:(ObjectType)o;
+- (BOOL)containsObject:(ObjectType)o;
+@end
+@interface NSDate : NSObject
++ (instancetype)distantFuture;
 @end
 @interface NSIndexPath : NSObject
 @property (readonly) NSInteger row;
