@@ -65,14 +65,22 @@ settings_m = read("src/HKSettingsViewController.m")
 
 # 2. Compatibilité entre fichiers
 keys = ["HKPrefKeepEphemeralMessages", "HKPrefKeepViewOnceMedia",
-        "HKPrefDisableScreenshotAlert", "HKPrefSafeMode"]
+        "HKPrefDisableScreenshotAlert", "HKPrefSafeMode",
+        "HKPrefBlockViewingReceipts", "HKPrefDisableViewOnceLimitations",
+        "HKPrefAllowEphemeralScreenshots", "HKPrefShowMarkSeenButton"]
+settings_keys = ["HKPrefKeepEphemeralMessages", "HKPrefSafeMode",
+        "HKPrefBlockViewingReceipts", "HKPrefDisableViewOnceLimitations",
+        "HKPrefAllowEphemeralScreenshots", "HKPrefShowMarkSeenButton"]
 for key in keys:
     check(f"clé déclarée {key}", key in prefs_h)
     check(f"clé définie {key}", key in prefs_m)
-    check(f"clé dans les réglages {key}", key in settings_m)
     check(f"défaut activé {key}", f"{key}: @YES" in prefs_m)
+for key in settings_keys:
+    check(f"clé dans les réglages {key}", key in settings_m)
 
-for getter in ["keepEphemeralMessages", "keepViewOnceMedia", "disableScreenshotAlert", "safeMode"]:
+for getter in ["keepEphemeralMessages", "keepViewOnceMedia", "disableScreenshotAlert", "safeMode",
+               "blockViewingReceipts", "disableViewOnceLimitations",
+               "allowEphemeralScreenshots", "showMarkSeenButton"]:
     check(f"getter {getter} déclaré", getter in prefs_h)
     check(f"getter {getter} utilisé dans les hooks", getter in tweak)
 
@@ -234,8 +242,7 @@ check("getter date seulement date/deadline, bool sans expir nu",
 for cls in ["IGDirectAfterViewDisappearingMessageSeenTracker",
             "IGDirectEphemeralMessageMetadata", "IGDirectCache"]:
     check(f"classe exacte 460 {cls}", cls in tweak)
-for sel in ["sendDisappearingMessagesAfterViewSeenState",
-            "purgeExpiredDisappearingMessages",
+for sel in ["purgeExpiredDisappearingMessages",
             "earliestExpiringDisappearingMessages",
             "hasExpired", "afterSendExpiryDate", "afterViewExpiryDate",
             "afterViewExpiryDurationInSeconds"]:
@@ -250,6 +257,31 @@ check("hooks exacts 460 signature stricte méthode propre",
 check("métadonnées 460 jamais expirées dates repoussées",
       "hk_exactHasExpired" in tweak and "hk_exactExpiryDate" in tweak
       and "[NSDate distantFuture]" in tweak and "4102444800" in tweak)
+check("état vu serveur jamais avalé (disparaît chez l'autre)",
+      '@selector(sendDisappearingMessagesAfterViewSeenState)' not in tweak
+      and 'HKInstallExact0(@"IGDirectAfterViewDisappearingMessageSeenTracker"' not in tweak
+      and "sendDisappearingMessagesAfterViewSeenState" in tweak
+      and "jamais hooké" in tweak)
+check("avis éphémère répété : désamorçage suppressions seulement",
+      "avis « messages" in tweak
+      and 'containsString:@"disappearing"] ||' not in tweak.split("BOOL expiryField")[1].split(";")[0])
+check("média éphémère réglages photo RyukGram",
+      "Média éphémère" in settings_m
+      and "Bloquer les accusés de visionnage" in settings_m
+      and "Désactiver les limitations de vue unique" in settings_m
+      and "Autoriser les captures d'écran" in settings_m
+      and "Afficher le bouton marquer comme vu" in settings_m)
+check("bouton œil Seen clic disparaît sinon jouable",
+      "hk_markSeenTapped" in tweak and "hk_hasPendingSeen" in tweak
+      and "hk_allowSeenOnce" in tweak and "👁 Seen" in tweak
+      and "hk_eventLoggerBeginPlayback" in tweak)
+check("enregistrer média éphémère sur iPhone",
+      "UIImageWriteToSavedPhotosAlbum" in tweak
+      and "HKFindLargestImageView" in tweak
+      and "⬇ Enregistrer" in tweak)
+check("lecteur vue unique overlay signature stricte",
+      "HKInstallViewerHooks" in tweak and "hk_viewerDidAppear" in tweak
+      and "IGDirectVisualMessageViewerController" in tweak)
 check("compteurs diagnostic avalages et minuteurs exacts",
       "hk_exactSwallowVoid0" in tweak
       and tweak.count("HK_ACTIVITY_INC(hk_activitySwallowed)") >= 3
@@ -258,7 +290,7 @@ check("compteurs diagnostic avalages et minuteurs exacts",
 # Réglages : appui long profil, interrupteurs
 check("appui long 0,5 s", "minimumPressDuration = 0.5" in tweak)
 check("bouton profil détecté", 'containsString:@"profile"' in tweak)
-check("4 lignes de réglages", settings_m.count("[HKSettingRow rowWithTitle:") == 4)
+check("6 lignes de réglages", settings_m.count("[HKSettingRow rowWithTitle:") == 6)
 check("interrupteurs UISwitch", "UISwitch" in settings_m)
 check("présentation réglages", "presentFromWindow" in settings_m)
 
