@@ -81,6 +81,9 @@ NSString *HKHookActivitySummary(void) {
         @"IGDirectQuickSyncDeltaApplicator",
         @"IGDirectVisualMessageViewerEventLogger",
         @"IGDirectVisualMessage",
+        @"IGDirectCache",
+        @"IGDirectAfterViewDisappearingMessageSeenTracker",
+        @"IGDirectEphemeralMessageMetadata",
         @"MDCoreDelta",
     ];
     NSMutableArray<NSString *> *present = [NSMutableArray array];
@@ -926,6 +929,126 @@ static void HKScanOwnMethods(Class cls, BOOL classMethod, NSString *classLower) 
     if (methods) free(methods);
 }
 
+
+// Diagnostic réel Instagram 460 chez Hosit (mode sûr, après
+// connexion) : applicators interceptés 92, suppressions avalées 0,
+// minuteurs refusés 0. Le scheduler exact n'expose aucune méthode
+// mot-clé : l'expiration passe en fait par IGDirectCache
+// purgeExpiredDisappearingMessages /
+// earliestExpiringDisappearingMessages, le déclencheur après lecture
+// IGDirectAfterViewDisappearingMessageSeenTracker
+// sendDisappearingMessagesAfterViewSeenState, et les métadonnées
+// IGDirectEphemeralMessageMetadata hasExpired / afterSendExpiryDate /
+// afterViewExpiryDurationInSeconds / afterViewExpiryDate. Hooks
+// exacts : classe exacte + sélecteur exact + méthode définie par la
+// classe + arité 0 + type de retour vérifié. Mode sûr gardé, aucun
+// balayage large ajouté, installation après connexion seulement.
+static BOOL HKKeepEphemeralOn(void) {
+    return [[HKPreferences sharedPreferences] keepEphemeralMessages];
+}
+static Method HKOwnMethod(Class cls, SEL sel) {
+    if (!cls || !sel) return NULL;
+    unsigned int count = 0;
+    Method *methods = class_copyMethodList(cls, &count);
+    Method found = NULL;
+    for (unsigned int i = 0; methods && i < count; i++) {
+        if (sel_isEqual(method_getName(methods[i]), sel)) { found = methods[i]; break; }
+    }
+    if (methods) free(methods);
+    return found;
+}
+static void hk_exactSwallowVoid0(id self, SEL _cmd) {
+    if (HKKeepEphemeralOn()) { HK_ACTIVITY_INC(hk_activitySwallowed); return; }
+    IMP o = HKScanOriginal(self, _cmd, NO);
+    if (o) ((void (*)(id, SEL))o)(self, _cmd);
+}
+static id hk_exactSwallowId0(id self, SEL _cmd) {
+    if (HKKeepEphemeralOn()) { HK_ACTIVITY_INC(hk_activitySwallowed); return nil; }
+    IMP o = HKScanOriginal(self, _cmd, NO);
+    return o ? ((id (*)(id, SEL))o)(self, _cmd) : nil;
+}
+static BOOL hk_exactSwallowBool0(id self, SEL _cmd) {
+    if (HKKeepEphemeralOn()) { HK_ACTIVITY_INC(hk_activitySwallowed); return NO; }
+    IMP o = HKScanOriginal(self, _cmd, NO);
+    return o ? ((BOOL (*)(id, SEL))o)(self, _cmd) : NO;
+}
+static NSInteger hk_exactSwallowInteger0(id self, SEL _cmd) {
+    if (HKKeepEphemeralOn()) { HK_ACTIVITY_INC(hk_activitySwallowed); return 0; }
+    IMP o = HKScanOriginal(self, _cmd, NO);
+    return o ? ((NSInteger (*)(id, SEL))o)(self, _cmd) : 0;
+}
+static BOOL hk_exactHasExpired(id self, SEL _cmd) {
+    if (HKKeepEphemeralOn()) { HK_ACTIVITY_INC(hk_activitySetter); return NO; }
+    IMP o = HKScanOriginal(self, _cmd, NO);
+    return o ? ((BOOL (*)(id, SEL))o)(self, _cmd) : NO;
+}
+static id hk_exactExpiryDate(id self, SEL _cmd) {
+    if (HKKeepEphemeralOn()) { HK_ACTIVITY_INC(hk_activitySetter); return [NSDate distantFuture]; }
+    IMP o = HKScanOriginal(self, _cmd, NO);
+    return o ? ((id (*)(id, SEL))o)(self, _cmd) : nil;
+}
+static double hk_exactDurationDouble(id self, SEL _cmd) {
+    if (HKKeepEphemeralOn()) { HK_ACTIVITY_INC(hk_activitySetter); return 4102444800.0; }
+    IMP o = HKScanOriginal(self, _cmd, NO);
+    return o ? ((double (*)(id, SEL))o)(self, _cmd) : 0;
+}
+static float hk_exactDurationFloat(id self, SEL _cmd) {
+    if (HKKeepEphemeralOn()) { HK_ACTIVITY_INC(hk_activitySetter); return 4102444800.0f; }
+    IMP o = HKScanOriginal(self, _cmd, NO);
+    return o ? ((float (*)(id, SEL))o)(self, _cmd) : 0;
+}
+static NSInteger hk_exactDurationInteger(id self, SEL _cmd) {
+    if (HKKeepEphemeralOn()) { HK_ACTIVITY_INC(hk_activitySetter); return 4102444800LL; }
+    IMP o = HKScanOriginal(self, _cmd, NO);
+    return o ? ((NSInteger (*)(id, SEL))o)(self, _cmd) : 0;
+}
+static void HKInstallExact0(NSString *className, SEL sel,
+                            IMP voidImp, IMP idImp, IMP boolImp,
+                            IMP integerImp, IMP doubleImp, IMP floatImp) {
+    Class cls = HKClass(className);
+    Method method = HKOwnMethod(cls, sel);
+    if (!method) return;
+    if (HKSelectorArity(NSStringFromSelector(sel)) != 0) return;
+    char *returnRaw = method_copyReturnType(method);
+    char ret = returnRaw ? returnRaw[0] : 0;
+    free(returnRaw);
+    IMP imp = NULL;
+    if (ret == 'v') imp = voidImp;
+    else if (ret == '@') imp = idImp;
+    else if (ret == 'B' || ret == 'c') imp = boolImp;
+    else if (ret == 'q' || ret == 'Q' || ret == 'l' || ret == 'L') imp = integerImp;
+    else if (ret == 'd') imp = doubleImp;
+    else if (ret == 'f') imp = floatImp;
+    if (imp) HKSwizzleOwn(cls, sel, imp, NO);
+}
+static void HKInstallExact460Hooks(void) {
+    HKInstallExact0(@"IGDirectCache",
+        @selector(purgeExpiredDisappearingMessages),
+        (IMP)hk_exactSwallowVoid0, (IMP)hk_exactSwallowId0,
+        (IMP)hk_exactSwallowBool0, (IMP)hk_exactSwallowInteger0, NULL, NULL);
+    HKInstallExact0(@"IGDirectCache",
+        @selector(earliestExpiringDisappearingMessages),
+        (IMP)hk_exactSwallowVoid0, (IMP)hk_exactSwallowId0,
+        (IMP)hk_exactSwallowBool0, (IMP)hk_exactSwallowInteger0, NULL, NULL);
+    HKInstallExact0(@"IGDirectAfterViewDisappearingMessageSeenTracker",
+        @selector(sendDisappearingMessagesAfterViewSeenState),
+        (IMP)hk_exactSwallowVoid0, (IMP)hk_exactSwallowId0,
+        (IMP)hk_exactSwallowBool0, (IMP)hk_exactSwallowInteger0, NULL, NULL);
+    HKInstallExact0(@"IGDirectEphemeralMessageMetadata",
+        @selector(hasExpired),
+        NULL, NULL, (IMP)hk_exactHasExpired, NULL, NULL, NULL);
+    HKInstallExact0(@"IGDirectEphemeralMessageMetadata",
+        @selector(afterSendExpiryDate),
+        NULL, (IMP)hk_exactExpiryDate, NULL, NULL, NULL, NULL);
+    HKInstallExact0(@"IGDirectEphemeralMessageMetadata",
+        @selector(afterViewExpiryDate),
+        NULL, (IMP)hk_exactExpiryDate, NULL, NULL, NULL, NULL);
+    HKInstallExact0(@"IGDirectEphemeralMessageMetadata",
+        @selector(afterViewExpiryDurationInSeconds),
+        NULL, NULL, NULL, (IMP)hk_exactDurationInteger,
+        (IMP)hk_exactDurationDouble, (IMP)hk_exactDurationFloat);
+}
+
 // Cause probable de l'échec chez Hosit : les classes Direct
 // d'Instagram sont chargées à la demande, après le lancement. Les
 // hooks posés au constructeur et à DidFinishLaunching ne les
@@ -1170,6 +1293,7 @@ static void HKInstallSettingsEntry(void) {
 static BOOL HKInstallHooks(void) {
     HKInstallSettingsEntry();
     if (!HKMainUIReady()) return NO; // pas encore connecté : rien
+    HKInstallExact460Hooks();
     HKScanDirectClasses();
     HKSwizzle(HKClass(@"IGDirectRealtimeIrisThreadDelta"),
               @selector(removeItemWithMessageId:),
