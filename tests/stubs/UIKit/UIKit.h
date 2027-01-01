@@ -10,6 +10,8 @@ enum { UITableViewCellStyleSubtitle = 1 };
 typedef NSInteger UITableViewCellSelectionStyle;
 enum { UITableViewCellSelectionStyleNone = 0 };
 typedef NSInteger UIBarButtonSystemItem;
+typedef NSInteger UIBarButtonItemStyle;
+enum { UIBarButtonItemStylePlain = 0 };
 enum { UIBarButtonSystemItemDone = 0 };
 typedef NSInteger UIModalPresentationStyle;
 enum { UIModalPresentationPageSheet = 1 };
@@ -60,9 +62,16 @@ extern NSString *const UIApplicationDidBecomeActiveNotification;
 @end
 @interface UINavigationItem : NSObject
 @property (nonatomic, strong) UIBarButtonItem *rightBarButtonItem;
+@property (nonatomic, strong) UIBarButtonItem *leftBarButtonItem;
 @end
 @interface UIBarButtonItem : NSObject
 - (instancetype)initWithBarButtonSystemItem:(UIBarButtonSystemItem)item target:(id)t action:(SEL)a;
+- (instancetype)initWithTitle:(NSString *)title style:(UIBarButtonItemStyle)style target:(id)t action:(SEL)a;
+@property (nonatomic, copy) NSString *title;
+@end
+@interface UIPasteboard : NSObject
++ (instancetype)generalPasteboard;
+@property (nonatomic, copy) NSString *string;
 @end
 @interface UIColor : NSObject
 + (instancetype)secondaryLabelColor;
