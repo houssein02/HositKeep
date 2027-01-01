@@ -162,6 +162,12 @@ check("après lu : date/durée disparition repoussée",
 check("après lu : actions 4 arguments / retour BOOL",
       "hk_genericId4" in tweak and "hk_genericBool4" in tweak
       and "arity <= 4" in tweak)
+# Theos/clang refuse un ternaire entre fonctions d'arités différentes
+# casté seulement de l'extérieur : chaque branche doit être (IMP).
+check("ternaires IMP arity 4/3 castés par branche",
+      "(arity == 4 ? (IMP)hk_genericVoid4 : (IMP)hk_genericVoid3)" in tweak
+      and "(arity == 4 ? (IMP)hk_genericId4 : (IMP)hk_genericId3)" in tweak
+      and "(IMP)(arity == 4 ?" not in tweak)
 check("après lu : diagnostic seen et réglage libellé",
       "afterseen" in settings_m
       and "après lecture" in settings_m)
@@ -186,6 +192,15 @@ check("tous minuteurs : diagnostic et libellé",
       "retention" in settings_m and "lifetime" in settings_m
       and "tous minuteurs de disparition" in settings_m
       and "24 h et autres durées" in settings_m)
+
+# Principe Watusi/WAImmortal transposé : état des hooks réellement
+# appelés dans le diagnostic, sans donnée de conversation.
+check("état des hooks dans le diagnostic",
+      "HKHookActivitySummary" in tweak
+      and "HKHookActivitySummary" in settings_m
+      and "hk_activityApplicator" in tweak
+      and "hk_activitySwallowed" in tweak
+      and "Classes clés présentes" in tweak)
 
 # Réglages : appui long profil, 3 interrupteurs
 check("appui long 0,5 s", "minimumPressDuration = 0.5" in tweak)
