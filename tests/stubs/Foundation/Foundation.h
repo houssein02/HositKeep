@@ -73,6 +73,8 @@ void dispatch_after(dispatch_time_t when, dispatch_queue_t queue, dispatch_block
 @end
 @interface NSMutableArray<ObjectType> : NSArray<ObjectType>
 + (instancetype)array;
+@property (readonly) ObjectType lastObject;
+- (void)removeLastObject;
 - (void)addObject:(ObjectType)o;
 - (void)removeObject:(ObjectType)o;
 @end
@@ -108,6 +110,8 @@ void dispatch_after(dispatch_time_t when, dispatch_queue_t queue, dispatch_block
 - (void)registerDefaults:(NSDictionary *)d;
 - (BOOL)boolForKey:(NSString *)k;
 - (void)setBool:(BOOL)v forKey:(NSString *)k;
+@end
+@interface NSException : NSObject
 @end
 @interface NSNotification : NSObject
 @end
