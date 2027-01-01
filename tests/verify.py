@@ -144,8 +144,9 @@ check("scheduler expiration hooké générique",
       and 'containsString:@"expir"' in tweak
       and "HKScanOwnMethods" in tweak)
 check("event logger screenshot 460",
-      'HKClass(@"IGDirectVisualMessageViewerEventLogger")' in tweak
-      and "didEndPlaybackForVisualMessage" in tweak)
+      'HKClassBySuffix(@"IGDirectVisualMessageViewerEventLogger")' in tweak
+      and "didEndPlaybackForVisualMessage" in tweak
+      and "HKClassNameHasSuffix" in tweak)
 check("hooks génériques signature vérifiée",
       "method_copyReturnType" in tweak and "HKSelectorArity" in tweak
       and "hk_genericVoid3" in tweak and "hk_genericBool0" in tweak)
@@ -254,9 +255,19 @@ check("hooks exacts 460 installés après connexion",
 check("hooks exacts 460 signature stricte méthode propre",
       "HKOwnMethod" in tweak and "HKInstallExact0" in tweak
       and "method_copyReturnType" in tweak)
-check("métadonnées 460 jamais expirées dates repoussées",
-      "hk_exactHasExpired" in tweak and "hk_exactExpiryDate" in tweak
-      and "[NSDate distantFuture]" in tweak and "4102444800" in tweak)
+check("métadonnées 460 jamais hookées expiration normale",
+      '@selector(hasExpired)' not in tweak
+      and '@selector(afterSendExpiryDate)' not in tweak
+      and '@selector(afterViewExpiryDate)' not in tweak
+      and "jamais hookées" in tweak)
+check("archive locale messages et médias, vu serveur normal",
+      "HositKeepArchive" in tweak and "HKArchiveText" in tweak
+      and "hk_exactEarliest" in tweak and "HKArchiveViewerMedia" in tweak
+      and "UIImageJPEGRepresentation" in tweak
+      and "hk_activityArchived" in tweak)
+check("lecteurs réels boutons Seen Enregistrer",
+      "IGDirectAggregatedMediaViewerViewController" in tweak
+      and 'HKClassBySuffix(name)' in tweak)
 check("état vu serveur jamais avalé (disparaît chez l'autre)",
       '@selector(sendDisappearingMessagesAfterViewSeenState)' not in tweak
       and 'HKInstallExact0(@"IGDirectAfterViewDisappearingMessageSeenTracker"' not in tweak
