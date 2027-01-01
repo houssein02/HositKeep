@@ -15,6 +15,8 @@ typedef struct { double width, height; } CGSize;
 typedef struct { CGPoint origin; CGSize size; } CGRect;
 static inline double CGRectGetWidth(CGRect r){return r.size.width;}
 static inline double CGRectGetMidX(CGRect r){return r.origin.x+r.size.width/2;}
+static inline double CGRectGetHeight(CGRect r){return r.size.height;}
+static inline CGRect CGRectMake(double x,double y,double w,double h){CGRect r; r.origin.x=x; r.origin.y=y; r.size.width=w; r.size.height=h; return r;}
 #define CGRectZero ((CGRect){{0,0},{0,0}})
 typedef void (^dispatch_block_t)(void);
 typedef long dispatch_once_t;
@@ -29,7 +31,7 @@ void dispatch_after(dispatch_time_t when, dispatch_queue_t queue, dispatch_block
 #define NS_ASSUME_NONNULL_BEGIN
 #define NS_ASSUME_NONNULL_END
 #define NS_ENUM(_t,_n) enum _n; typedef enum _n _n; enum _n
-@class NSString, NSArray, NSDictionary, NSNumber, NSNotificationCenter, NSUserDefaults, NSIndexPath;
+@class NSString, NSArray, NSDictionary, NSNumber, NSNotificationCenter, NSUserDefaults, NSIndexPath, NSError;
 @protocol NSObject
 @end
 @interface NSObject <NSObject>
@@ -108,10 +110,13 @@ void dispatch_after(dispatch_time_t when, dispatch_queue_t queue, dispatch_block
 @interface NSUserDefaults : NSObject
 + (instancetype)standardUserDefaults;
 - (void)registerDefaults:(NSDictionary *)d;
+- (id)objectForKey:(NSString *)k;
 - (BOOL)boolForKey:(NSString *)k;
 - (void)setBool:(BOOL)v forKey:(NSString *)k;
 @end
 @interface NSException : NSObject
+@end
+@interface NSError : NSObject
 @end
 @interface NSNotification : NSObject
 @end
