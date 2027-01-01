@@ -3,8 +3,12 @@
 // 1. Messages éphémères gardés sans disparaître pour lui, quel que
 //    soit le minuteur : après lecture, 24 h, ou toute autre durée
 //    programmée (réglages Instagram de Hosit)
-// 2. Photos et vidéos vue unique gardées
-// 3. Sans alerte capture d'écran
+// 2. Média éphémère : accusés de visionnage bloqués, limitations
+//    vue unique désactivées (rejouable/boucle), captures et
+//    enregistrement autorisés, bouton œil Seen (clic = disparaît,
+//    sinon reste jouable)
+// 3. Messages gardés localement seulement : l'état vu part au
+//    serveur, donc chez l'autre ils disparaissent normalement
 // Réglages : appui long sur le bouton profil en bas à droite.
 //
 // IMPORTANT — aucun CydiaSubstrate / Logos :
@@ -72,6 +76,8 @@ static long hk_activitySwallowed = 0;
 static long hk_activityViewOnce = 0;
 static long hk_activitySetter = 0;
 static long hk_activityMDCore = 0;
+static long hk_activitySeenSent = 0;
+static long hk_activitySaved = 0;
 #define HK_ACTIVITY_INC(counter) __sync_add_and_fetch(&(counter), 1)
 
 NSString *HKHookActivitySummary(void) {
@@ -97,14 +103,28 @@ NSString *HKHookActivitySummary(void) {
         @"Classes clés absentes/pas encore chargées : %@\n"
         @"Applicators interceptés : %ld, suppressions/expirations avalées : %ld, "
         @"vue unique forcée rejouable : %ld, minuteurs refusés : %ld, "
-        @"suppressions MDCore avalées : %ld\n"
+        @"suppressions MDCore avalées : %ld, Seen envoyés : %ld, "
+        @"médias enregistrés : %ld\n"
         @"Mode sûr : %@, écran principal vu (hooks après connexion) : %@",
         present.count ? [present componentsJoinedByString:@", "] : @"aucune",
         missing.count ? [missing componentsJoinedByString:@", "] : @"aucune",
         hk_activityApplicator, hk_activitySwallowed, hk_activityViewOnce,
-        hk_activitySetter, hk_activityMDCore,
+        hk_activitySetter, hk_activityMDCore, hk_activitySeenSent,
+        hk_activitySaved,
         [[HKPreferences sharedPreferences] safeMode] ? @"oui" : @"non",
         hk_mainUISeen ? @"oui" : @"pas encore"];
+}
+
+static BOOL HKBlockViewingReceipts(void) {
+    return [[HKPreferences sharedPreferences] blockViewingReceipts];
+}
+static BOOL HKDisableViewOnceLimitations(void) {
+    HKPreferences *prefs = [HKPreferences sharedPreferences];
+    return [prefs disableViewOnceLimitations] || [prefs keepViewOnceMedia];
+}
+static BOOL HKAllowEphemeralScreenshots(void) {
+    HKPreferences *prefs = [HKPreferences sharedPreferences];
+    return [prefs allowEphemeralScreenshots] || [prefs disableScreenshotAlert];
 }
 
 // Registre des implémentations d'origine des classes découvertes par
@@ -207,7 +227,7 @@ static IMP hk_orig_viewMode = NULL;
 static NSInteger hk_viewMode(id self, SEL _cmd) {
     NSInteger mode = hk_orig_viewMode
         ? ((NSInteger (*)(id, SEL))hk_orig_viewMode)(self, _cmd) : 0;
-    if (mode == 0 && [[HKPreferences sharedPreferences] keepViewOnceMedia]) {
+    if (mode == 0 && HKDisableViewOnceLimitations()) {
         HK_ACTIVITY_INC(hk_activityViewOnce);
         return 1;
     }
@@ -232,7 +252,7 @@ static NSInteger hk_scanViewMode(id self, SEL _cmd) {
     IMP original = HKScanOriginal(self, _cmd, NO);
     NSInteger mode = original
         ? ((NSInteger (*)(id, SEL))original)(self, _cmd) : 0;
-    if (mode == 0 && [[HKPreferences sharedPreferences] keepViewOnceMedia]) {
+    if (mode == 0 && HKDisableViewOnceLimitations()) {
         HK_ACTIVITY_INC(hk_activityViewOnce);
         return 1;
     }
@@ -265,14 +285,12 @@ static void HKDefuseRec(id updates, NSInteger depth, NSMutableSet *seen) {
             const char *elementName = class_getName(object_getClass(element));
             NSString *lower = elementName
                 ? [[NSString stringWithUTF8String:elementName] lowercaseString] : @"";
+            // Seulement les suppressions : retirer les éléments
+            // expiration/mode faisait répéter l'avis « messages
+            // éphémères mis à jour » à chaque message.
             if ([lower containsString:@"deletemessage"] ||
                 [lower containsString:@"removemessage"] ||
-                [lower containsString:@"messagedeletion"] ||
-                [lower containsString:@"messageexpiration"] ||
-                [lower containsString:@"disappearingmessageexpiration"] ||
-                [lower containsString:@"ephemeralmessageexpiration"] ||
-                [lower containsString:@"retentionexpiration"] ||
-                [lower containsString:@"lifetimeexpiration"]) {
+                [lower containsString:@"messagedeletion"]) {
                 [(NSMutableArray *)updates removeObject:element];
             } else {
                 HKDefuseRec(element, depth + 1, seen);
@@ -321,25 +339,16 @@ static void HKDefuseRec(id updates, NSInteger depth, NSMutableSet *seen) {
             const char *fieldRaw = ivar_getName(fields[i]);
             NSString *field = fieldRaw
                 ? [[NSString stringWithUTF8String:fieldRaw] lowercaseString] : @"";
-            // Tout minuteur : après lecture, 24 h (86400 s) ou autre
-            // durée, le champ dit expiration/disparition/rétention.
+            // Seulement les champs de suppression de message.
+            // Avant, tout champ disappearing/expir/retention était
+            // vidé dans les updates : Instagram croyait le mode
+            // éphémère modifié et répétait l'avis à chaque message,
+            // et l'état vu ne partait plus. Le garde local passe
+            // par purge/metadata exactes, pas par le mode du fil.
             BOOL expiryField = [field containsString:@"removemessage"] ||
                 [field containsString:@"deletemessage"] ||
                 [field containsString:@"removeitem"] ||
-                [field containsString:@"deleteitem"] ||
-                [field containsString:@"disappearing"] ||
-                [field containsString:@"expir"] ||
-                [field containsString:@"retention"] ||
-                [field containsString:@"lifetime"] ||
-                [field containsString:@"timetolive"] ||
-                (([field containsString:@"ephemeral"] ||
-                  [field containsString:@"vanish"]) &&
-                 ([field containsString:@"date"] ||
-                  [field containsString:@"time"] ||
-                  [field containsString:@"duration"] ||
-                  [field containsString:@"timestamp"] ||
-                  [field containsString:@"seconds"] ||
-                  [field containsString:@"hours"]));
+                [field containsString:@"deleteitem"];
             if (encoding[0] != '@') {
                 // Champs numériques (durée 86400 pour 24 h, mode, dates
                 // en nombre) jamais écrits par offset mémoire : bitfields,
@@ -469,16 +478,22 @@ static BOOL HKIsEventLogger(id self) {
 }
 
 static BOOL HKShouldSwallow(id self, SEL sel) {
+    // L'état vu après lecture doit partir au serveur : c'est lui qui
+    // fait disparaître les messages chez l'autre. Le garde est
+    // local seulement (purge/metadata). L'avaler gardait les
+    // messages des deux côtés et répétait l'avis éphémère.
+    if ([NSStringFromSelector(sel) isEqualToString:
+            @"sendDisappearingMessagesAfterViewSeenState"]) return NO;
     NSString *name = [NSStringFromSelector(sel) lowercaseString];
     HKPreferences *prefs = [HKPreferences sharedPreferences];
     BOOL safe = [prefs safeMode];
-    if ([name containsString:@"screenshot"] && [prefs disableScreenshotAlert]) {
+    if ([name containsString:@"screenshot"] && HKAllowEphemeralScreenshots()) {
         // Mode sûr : seule la classe exacte relevée en 460 est avalée.
         if (safe && !HKIsEventLogger(self)) return NO;
         HK_ACTIVITY_INC(hk_activitySwallowed);
         return YES;
     }
-    if ([name containsString:@"didendplayback"] && [prefs keepViewOnceMedia]) {
+    if ([name containsString:@"didendplayback"] && HKBlockViewingReceipts()) {
         if (safe && !HKIsEventLogger(self)) return NO;
         HK_ACTIVITY_INC(hk_activitySwallowed);
         return YES;
@@ -751,7 +766,9 @@ static void HKScanOwnMethods(Class cls, BOOL classMethod, NSString *classLower) 
         NSString *name = NSStringFromSelector(sel);
         NSString *lower = [name lowercaseString];
         if ([lower hasPrefix:@"init"] || [lower isEqualToString:@"dealloc"] ||
-            [lower isEqualToString:@"viewmode"]) continue;
+            [lower isEqualToString:@"viewmode"] ||
+            [name isEqualToString:@"sendDisappearingMessagesAfterViewSeenState"])
+            continue;
         NSUInteger arity = HKSelectorArity(name);
         char *returnRaw = method_copyReturnType(methods[i]);
         char ret = returnRaw ? returnRaw[0] : 'v';
@@ -935,9 +952,10 @@ static void HKScanOwnMethods(Class cls, BOOL classMethod, NSString *classLower) 
 // minuteurs refusés 0. Le scheduler exact n'expose aucune méthode
 // mot-clé : l'expiration passe en fait par IGDirectCache
 // purgeExpiredDisappearingMessages /
-// earliestExpiringDisappearingMessages, le déclencheur après lecture
-// IGDirectAfterViewDisappearingMessageSeenTracker
-// sendDisappearingMessagesAfterViewSeenState, et les métadonnées
+// earliestExpiringDisappearingMessages et les métadonnées
+// (sendDisappearingMessagesAfterViewSeenState n'est plus avalé :
+// l'état vu part au serveur, disparition normale chez l'autre,
+// garde local seulement par purge/metadata ci-dessous)
 // IGDirectEphemeralMessageMetadata hasExpired / afterSendExpiryDate /
 // afterViewExpiryDurationInSeconds / afterViewExpiryDate. Hooks
 // exacts : classe exacte + sélecteur exact + méthode définie par la
@@ -1030,10 +1048,7 @@ static void HKInstallExact460Hooks(void) {
         @selector(earliestExpiringDisappearingMessages),
         (IMP)hk_exactSwallowVoid0, (IMP)hk_exactSwallowId0,
         (IMP)hk_exactSwallowBool0, (IMP)hk_exactSwallowInteger0, NULL, NULL);
-    HKInstallExact0(@"IGDirectAfterViewDisappearingMessageSeenTracker",
-        @selector(sendDisappearingMessagesAfterViewSeenState),
-        (IMP)hk_exactSwallowVoid0, (IMP)hk_exactSwallowId0,
-        (IMP)hk_exactSwallowBool0, (IMP)hk_exactSwallowInteger0, NULL, NULL);
+    // Pas de hook sur sendDisappearingMessagesAfterViewSeenState.
     HKInstallExact0(@"IGDirectEphemeralMessageMetadata",
         @selector(hasExpired),
         NULL, NULL, (IMP)hk_exactHasExpired, NULL, NULL, NULL);
@@ -1055,6 +1070,7 @@ static void HKInstallExact460Hooks(void) {
 // trouvaient pas encore, donc rien n'était hooké. On balaie donc les
 // classes déjà chargées à chaque réessai, et on hooke toute classe
 // Direct qui définit elle-même un des sélecteurs réels ci-dessus.
+static void HKInstallViewerHooks(void);
 static void HKScanDirectClasses(void) {
     unsigned int count = 0;
     Class *classes = objc_copyClassList(&count);
@@ -1072,6 +1088,10 @@ static void HKScanDirectClasses(void) {
             continue;
         }
         if (!strstr(name, "Direct") && !strstr(name, "MDCore")) continue;
+        // Tracker vu après lecture : jamais hooké, l'état vu part
+        // au serveur pour que l'autre voie les messages disparaître.
+        if (strcmp(name, "IGDirectAfterViewDisappearingMessageSeenTracker") == 0)
+            continue;
         NSString *classLower = [[NSString stringWithUTF8String:name] lowercaseString];
         // Mode sûr (défaut) : balayage générique seulement sur les
         // classes exactes relevées chez Hosit en 460. Les autres
@@ -1104,6 +1124,7 @@ static void HKScanDirectClasses(void) {
         }
     }
     free(classes);
+    HKInstallViewerHooks();
 }
 
 // EventLogger 460, signatures exactes : atIndex: est un NSInteger,
@@ -1112,7 +1133,37 @@ static void HKScanDirectClasses(void) {
 // flottant lu comme pointeur).
 static void hk_eventLoggerScreenshot(id self, SEL _cmd, id controller,
                                      id message, NSInteger index) {
-    if ([[HKPreferences sharedPreferences] disableScreenshotAlert]) return;
+    if (HKAllowEphemeralScreenshots()) return;
+    IMP original = HKScanOriginal(self, _cmd, NO);
+    if (original)
+        ((void (*)(id, SEL, id, id, NSInteger))original)(
+            self, _cmd, controller, message, index);
+}
+// Média éphémère, accusé de visionnage en attente : fin de lecture
+// avalée tant que Bloquer les accusés est activé, média rejouable et
+// expéditeur non prévenu. Bouton œil Seen : l'appel d'origine part
+// une fois, le média disparaît. Sans clic, rien ne part.
+static BOOL hk_allowSeenOnce = NO;
+static BOOL hk_hasPendingSeen = NO;
+static id hk_pendingSeenLogger = nil;
+static id hk_pendingSeenController = nil;
+static id hk_pendingSeenMessage = nil;
+static NSInteger hk_pendingSeenIndex = 0;
+static double hk_pendingSeenTime = 0;
+static NSInteger hk_pendingSeenNavType = 0;
+static IMP hk_pendingSeenOriginal = NULL;
+
+static void HKClearPendingSeen(void) {
+    hk_hasPendingSeen = NO;
+    hk_pendingSeenLogger = nil;
+    hk_pendingSeenController = nil;
+    hk_pendingSeenMessage = nil;
+    hk_pendingSeenOriginal = NULL;
+}
+
+static void hk_eventLoggerBeginPlayback(id self, SEL _cmd, id controller,
+                                        id message, NSInteger index) {
+    if (HKBlockViewingReceipts() && !hk_allowSeenOnce) return;
     IMP original = HKScanOriginal(self, _cmd, NO);
     if (original)
         ((void (*)(id, SEL, id, id, NSInteger))original)(
@@ -1122,11 +1173,209 @@ static void hk_eventLoggerEndPlayback(id self, SEL _cmd, id controller,
                                       id message, NSInteger index,
                                       double mediaCurrentTime,
                                       NSInteger navType) {
-    if ([[HKPreferences sharedPreferences] keepViewOnceMedia]) return;
     IMP original = HKScanOriginal(self, _cmd, NO);
+    if (hk_allowSeenOnce) {
+        hk_allowSeenOnce = NO;
+        HKClearPendingSeen();
+        if (original) {
+            HK_ACTIVITY_INC(hk_activitySeenSent);
+            ((void (*)(id, SEL, id, id, NSInteger, double, NSInteger))original)(
+                self, _cmd, controller, message, index, mediaCurrentTime, navType);
+        }
+        return;
+    }
+    if (HKBlockViewingReceipts()) {
+        hk_hasPendingSeen = YES;
+        hk_pendingSeenLogger = self;
+        hk_pendingSeenController = controller;
+        hk_pendingSeenMessage = message;
+        hk_pendingSeenIndex = index;
+        hk_pendingSeenTime = mediaCurrentTime;
+        hk_pendingSeenNavType = navType;
+        hk_pendingSeenOriginal = original;
+        HK_ACTIVITY_INC(hk_activitySwallowed);
+        return;
+    }
     if (original)
         ((void (*)(id, SEL, id, id, NSInteger, double, NSInteger))original)(
             self, _cmd, controller, message, index, mediaCurrentTime, navType);
+}
+
+#pragma mark - Média éphémère : boutons Seen / Enregistrer dans le lecteur
+
+static const NSInteger kHKOverlayTag = 77001;
+
+static UIImageView *HKFindLargestImageView(UIView *view, CGFloat *bestArea) {
+    UIImageView *best = nil;
+    if ([view isKindOfClass:[UIImageView class]] &&
+        ((UIImageView *)view).image && view.tag != kHKOverlayTag) {
+        CGFloat area = CGRectGetWidth(view.bounds) * CGRectGetHeight(view.bounds);
+        if (area > *bestArea) { *bestArea = area; best = (UIImageView *)view; }
+    }
+    for (UIView *subview in view.subviews) {
+        UIImageView *candidate = HKFindLargestImageView(subview, bestArea);
+        if (candidate) best = candidate;
+    }
+    return best;
+}
+
+static void hk_saveFinished(UIViewController *self, SEL _cmd, UIImage *image,
+                            NSError *error, void *context) {
+    (void)_cmd; (void)image; (void)context;
+    UIView *overlay = [self.view viewWithTag:kHKOverlayTag];
+    UIButton *save = (UIButton *)[overlay viewWithTag:2];
+    if ([save isKindOfClass:[UIButton class]]) {
+        [save setTitle:error ? @"Échec" : @"Enregistré ✓"
+              forState:UIControlStateNormal];
+    }
+    if (!error) HK_ACTIVITY_INC(hk_activitySaved);
+}
+
+static void hk_saveEphemeralTapped(UIViewController *self, SEL _cmd,
+                                   UIButton *sender) {
+    (void)_cmd;
+    if (!HKAllowEphemeralScreenshots()) return;
+    CGFloat bestArea = 10000.0;
+    UIImageView *imageView = HKFindLargestImageView(self.view, &bestArea);
+    UIImage *image = imageView.image;
+    if (!image) {
+        // Vidéo ou image rendue autrement : capture du lecteur,
+        // boutons HositKeep cachés pendant la capture.
+        UIView *overlay = [self.view viewWithTag:kHKOverlayTag];
+        overlay.hidden = YES;
+        UIGraphicsBeginImageContextWithOptions(self.view.bounds.size, NO, 0);
+        [self.view drawViewHierarchyInRect:self.view.bounds
+                        afterScreenUpdates:NO];
+        image = UIGraphicsGetImageFromCurrentImageContext();
+        UIGraphicsEndImageContext();
+        overlay.hidden = NO;
+    }
+    if (!image) {
+        [sender setTitle:@"Échec" forState:UIControlStateNormal];
+        return;
+    }
+    [sender setTitle:@"Enregistrement…" forState:UIControlStateNormal];
+    UIImageWriteToSavedPhotosAlbum(
+        image, self,
+        @selector(hk_saveFinished:didFinishSavingWithError:contextInfo:), NULL);
+}
+
+static void hk_markSeenTapped(UIViewController *self, SEL _cmd,
+                              UIButton *sender) {
+    (void)_cmd; (void)sender;
+    if (hk_hasPendingSeen && hk_pendingSeenOriginal) {
+        IMP original = hk_pendingSeenOriginal;
+        id logger = hk_pendingSeenLogger;
+        id controller = hk_pendingSeenController;
+        id message = hk_pendingSeenMessage;
+        NSInteger index = hk_pendingSeenIndex;
+        double time = hk_pendingSeenTime;
+        NSInteger navType = hk_pendingSeenNavType;
+        HKClearPendingSeen();
+        HK_ACTIVITY_INC(hk_activitySeenSent);
+        ((void (*)(id, SEL, id, id, NSInteger, double, NSInteger))original)(
+            logger,
+            @selector(visualMessageViewerController:didEndPlaybackForVisualMessage:atIndex:mediaCurrentTime:forNavType:),
+            controller, message, index, time, navType);
+    } else {
+        // Pas encore de fin de lecture avalée : laisser passer la
+        // prochaine, déclenchée par la fermeture du lecteur.
+        hk_allowSeenOnce = YES;
+    }
+    if (self.presentingViewController) {
+        [self dismissViewControllerAnimated:YES completion:nil];
+    } else if (self.navigationController &&
+               self.navigationController.viewControllers.count > 1) {
+        [self.navigationController popViewControllerAnimated:YES];
+    } else {
+        [self dismissViewControllerAnimated:YES completion:nil];
+    }
+}
+
+static UIButton *HKOverlayButton(NSString *title, NSInteger tag,
+                                 id target, SEL action) {
+    UIButton *button = [UIButton buttonWithType:UIButtonTypeSystem];
+    button.tag = tag;
+    [button setTitle:title forState:UIControlStateNormal];
+    [button setTitleColor:[UIColor whiteColor] forState:UIControlStateNormal];
+    button.titleLabel.font = [UIFont systemFontOfSize:16.0];
+    button.backgroundColor = [UIColor colorWithWhite:0.0 alpha:0.55];
+    button.layer.cornerRadius = 22.0;
+    button.layer.masksToBounds = YES;
+    [button addTarget:target action:action
+     forControlEvents:UIControlEventTouchUpInside];
+    return button;
+}
+
+static void HKInstallViewerOverlay(UIViewController *viewer) {
+    if (!viewer || !viewer.view) return;
+    BOOL showSeen = [[HKPreferences sharedPreferences] showMarkSeenButton];
+    BOOL showSave = HKAllowEphemeralScreenshots();
+    UIView *old = [viewer.view viewWithTag:kHKOverlayTag];
+    [old removeFromSuperview];
+    if (!showSeen && !showSave) return;
+    CGFloat width = CGRectGetWidth(viewer.view.bounds);
+    CGFloat height = CGRectGetHeight(viewer.view.bounds);
+    if (width < 100.0 || height < 100.0) return;
+    UIView *overlay = [[UIView alloc] initWithFrame:
+        CGRectMake(16.0, height - 116.0, width - 32.0, 52.0)];
+    overlay.tag = kHKOverlayTag;
+    overlay.autoresizingMask = UIViewAutoresizingFlexibleWidth |
+                               UIViewAutoresizingFlexibleTopMargin;
+    CGFloat buttonWidth = (width - 32.0 - (showSeen && showSave ? 12.0 : 0.0)) /
+                          (showSeen && showSave ? 2.0 : 1.0);
+    CGFloat x = 0.0;
+    if (showSave) {
+        UIButton *save = HKOverlayButton(@"⬇ Enregistrer", 2, viewer,
+                                         @selector(hk_saveEphemeralTapped:));
+        save.frame = CGRectMake(x, 4.0, buttonWidth, 44.0);
+        save.accessibilityLabel = @"Enregistrer le média éphémère";
+        [overlay addSubview:save];
+        x += buttonWidth + 12.0;
+    }
+    if (showSeen) {
+        UIButton *seen = HKOverlayButton(@"👁 Seen", 1, viewer,
+                                         @selector(hk_markSeenTapped:));
+        seen.frame = CGRectMake(x, 4.0, buttonWidth, 44.0);
+        seen.accessibilityLabel = @"Marquer comme vu";
+        [overlay addSubview:seen];
+    }
+    [viewer.view addSubview:overlay];
+    [viewer.view bringSubviewToFront:overlay];
+}
+
+static IMP hk_orig_viewerDidAppear = NULL;
+static void hk_viewerDidAppear(UIViewController *self, SEL _cmd, BOOL animated) {
+    if (hk_orig_viewerDidAppear) {
+        ((void (*)(id, SEL, BOOL))hk_orig_viewerDidAppear)(self, _cmd, animated);
+    }
+    HKInstallViewerOverlay(self);
+}
+
+static void HKInstallViewerHooks(void) {
+    Class viewer = HKClass(@"IGDirectVisualMessageViewerController");
+    if (!viewer) return;
+    if (!class_getInstanceMethod(viewer, @selector(hk_markSeenTapped:))) {
+        class_addMethod(viewer, @selector(hk_markSeenTapped:),
+                        (IMP)hk_markSeenTapped, "v@:@");
+        class_addMethod(viewer, @selector(hk_saveEphemeralTapped:),
+                        (IMP)hk_saveEphemeralTapped, "v@:@");
+        class_addMethod(viewer,
+            @selector(hk_saveFinished:didFinishSavingWithError:contextInfo:),
+            (IMP)hk_saveFinished, "v@:@@^v");
+    }
+    // Signature stricte : viewDidAppear: retour void, 1 argument BOOL.
+    Method method = class_getInstanceMethod(viewer, @selector(viewDidAppear:));
+    if (!method) return;
+    char *returnRaw = method_copyReturnType(method);
+    char ret = returnRaw ? returnRaw[0] : 0;
+    free(returnRaw);
+    char *argRaw = method_copyArgumentType(method, 2);
+    char arg = argRaw ? argRaw[0] : 0;
+    free(argRaw);
+    if (ret != 'v' || (arg != 'B' && arg != 'c')) return;
+    HKSwizzle(viewer, @selector(viewDidAppear:),
+              (IMP)hk_viewerDidAppear, &hk_orig_viewerDidAppear, NO);
 }
 
 #pragma mark - 3. Sans alerte capture d'écran
@@ -1134,7 +1383,7 @@ static void hk_eventLoggerEndPlayback(id self, SEL _cmd, id controller,
 // Blocage anti-capture sur les médias visuels.
 static IMP hk_orig_setShouldBlockScreenshot = NULL;
 static void hk_setShouldBlockScreenshot(id self, SEL _cmd, BOOL block, id viewModel) {
-    if ([[HKPreferences sharedPreferences] disableScreenshotAlert]) {
+    if (HKAllowEphemeralScreenshots()) {
         block = NO;
     }
     if (hk_orig_setShouldBlockScreenshot) {
@@ -1148,7 +1397,7 @@ static void hk_setShouldBlockScreenshot(id self, SEL _cmd, BOOL block, id viewMo
     static IMP hk_orig_##NAME = NULL;                                       \
     static id hk_##NAME(id self, SEL _cmd, id controller, id message,       \
                         NSInteger index) {                                  \
-        if ([[HKPreferences sharedPreferences] disableScreenshotAlert]) {   \
+        if (HKAllowEphemeralScreenshots()) {   \
             return nil;                                                     \
         }                                                                   \
         if (!hk_orig_##NAME) return nil;                                    \
@@ -1181,7 +1430,7 @@ static id hk_screenshotObserverInit(id self, SEL _cmd, id controller) {
 #define HK_SCREENSHOT_SEEN_HOOKS(NAME)                                      \
     static IMP hk_orig_##NAME##Taken = NULL;                                \
     static void hk_##NAME##Taken(id self, SEL _cmd, id observer) {          \
-        if (![[HKPreferences sharedPreferences] disableScreenshotAlert] &&   \
+        if (!HKAllowEphemeralScreenshots() &&   \
             hk_orig_##NAME##Taken) {                                        \
             ((void (*)(id, SEL, id))hk_orig_##NAME##Taken)(self, _cmd, observer); \
         }                                                                   \
@@ -1189,7 +1438,7 @@ static id hk_screenshotObserverInit(id self, SEL _cmd, id controller) {
     static IMP hk_orig_##NAME##Active = NULL;                               \
     static void hk_##NAME##Active(id self, SEL _cmd, id observer,           \
                                   NSInteger event) {                        \
-        if (![[HKPreferences sharedPreferences] disableScreenshotAlert] &&   \
+        if (!HKAllowEphemeralScreenshots() &&   \
             hk_orig_##NAME##Active) {                                       \
             ((void (*)(id, SEL, id, NSInteger))hk_orig_##NAME##Active)(     \
                 self, _cmd, observer, event);                               \
@@ -1342,6 +1591,10 @@ static BOOL HKInstallHooks(void) {
     HKSwizzleOwn(HKClass(@"IGDirectVisualMessageViewerEventLogger"),
         @selector(visualMessageViewerController:didEndPlaybackForVisualMessage:atIndex:mediaCurrentTime:forNavType:),
         (IMP)hk_eventLoggerEndPlayback, NO);
+    HKSwizzleOwn(HKClass(@"IGDirectVisualMessageViewerEventLogger"),
+        @selector(visualMessageViewerController:didBeginPlaybackForVisualMessage:atIndex:),
+        (IMP)hk_eventLoggerBeginPlayback, NO);
+    HKInstallViewerHooks();
     HKSwizzle(HKClass(@"IGDirectVisualMessageScreenshotSafetyLogger"),
               @selector(initWithUserSession:entryPoint:),
               (IMP)hk_screenshotLoggerInit, &hk_orig_screenshotLoggerInit, NO);

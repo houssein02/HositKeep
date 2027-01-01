@@ -7,6 +7,10 @@ extern NSString *const HKPrefKeepEphemeralMessages;
 extern NSString *const HKPrefKeepViewOnceMedia;
 extern NSString *const HKPrefDisableScreenshotAlert;
 extern NSString *const HKPrefSafeMode;
+extern NSString *const HKPrefBlockViewingReceipts;
+extern NSString *const HKPrefDisableViewOnceLimitations;
+extern NSString *const HKPrefAllowEphemeralScreenshots;
+extern NSString *const HKPrefShowMarkSeenButton;
 
 /// Posted (object = key) whenever a switch changes, so hooks update instantly.
 extern NSString *const HKPreferencesDidChangeNotification;
@@ -30,6 +34,11 @@ extern NSString *const HKPreferencesDidChangeNotification;
 /// (écran principal visible), classes exactes connues seulement,
 /// pas de balayage générique large des classes Direct.
 - (BOOL)safeMode;
+/// Média éphémère (mêmes réglages que la photo RyukGram de Hosit).
+- (BOOL)blockViewingReceipts;
+- (BOOL)disableViewOnceLimitations;
+- (BOOL)allowEphemeralScreenshots;
+- (BOOL)showMarkSeenButton;
 
 - (BOOL)boolForKey:(NSString *)key;
 - (void)setBool:(BOOL)value forKey:(NSString *)key;
