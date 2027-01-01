@@ -85,6 +85,7 @@ void dispatch_after(dispatch_time_t when, dispatch_queue_t queue, dispatch_block
 @interface NSMutableDictionary<KeyType, ObjectType> : NSDictionary<KeyType, ObjectType>
 + (instancetype)dictionary;
 - (void)setObject:(ObjectType)object forKeyedSubscript:(KeyType)key;
+- (void)removeObjectForKey:(KeyType)key;
 @end
 @interface NSSet<ObjectType> : NSObject
 @property (readonly) NSUInteger count;
