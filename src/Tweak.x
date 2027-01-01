@@ -1,6 +1,8 @@
 // HositKeep — tweak Instagram de Hosit.
 //
-// 1. Messages éphémères gardés sans disparaître pour lui
+// 1. Messages éphémères gardés sans disparaître pour lui, quel que
+//    soit le minuteur : après lecture, 24 h, ou toute autre durée
+//    programmée (réglages Instagram de Hosit)
 // 2. Photos et vidéos vue unique gardées
 // 3. Sans alerte capture d'écran
 // Réglages : appui long sur le bouton profil en bas à droite.
@@ -189,7 +191,12 @@ static void HKDefuseRec(id updates, NSInteger depth, NSMutableSet *seen) {
                 ? [[NSString stringWithUTF8String:elementName] lowercaseString] : @"";
             if ([lower containsString:@"deletemessage"] ||
                 [lower containsString:@"removemessage"] ||
-                [lower containsString:@"messagedeletion"]) {
+                [lower containsString:@"messagedeletion"] ||
+                [lower containsString:@"messageexpiration"] ||
+                [lower containsString:@"disappearingmessageexpiration"] ||
+                [lower containsString:@"ephemeralmessageexpiration"] ||
+                [lower containsString:@"retentionexpiration"] ||
+                [lower containsString:@"lifetimeexpiration"]) {
                 [(NSMutableArray *)updates removeObject:element];
             } else {
                 HKDefuseRec(element, depth + 1, seen);
@@ -203,6 +210,24 @@ static void HKDefuseRec(id updates, NSInteger depth, NSMutableSet *seen) {
         return;
     }
     if ([updates isKindOfClass:[NSDictionary class]]) {
+        // Minuteur quelconque (après lecture, 24 h, autre durée) :
+        // les clés d'expiration/rétention d'un dictionnaire modifiable
+        // sont retirées, pas seulement les champs d'objets.
+        if ([updates isKindOfClass:[NSMutableDictionary class]]) {
+            for (id key in [NSArray arrayWithArray:
+                     [(NSDictionary *)updates allKeys]]) {
+                if (![key isKindOfClass:[NSString class]]) continue;
+                NSString *lower = [(NSString *)key lowercaseString];
+                if ([lower containsString:@"removemessage"] ||
+                    [lower containsString:@"deletemessage"] ||
+                    [lower containsString:@"expir"] ||
+                    [lower containsString:@"disappearing"] ||
+                    [lower containsString:@"retention"] ||
+                    [lower containsString:@"lifetime"] ||
+                    [lower containsString:@"timetolive"])
+                    [(NSMutableDictionary *)updates removeObjectForKey:key];
+            }
+        }
         for (id element in [(NSDictionary *)updates allValues])
             HKDefuseRec(element, depth + 1, seen);
         return;
@@ -221,17 +246,56 @@ static void HKDefuseRec(id updates, NSInteger depth, NSMutableSet *seen) {
         Ivar *fields = class_copyIvarList(cls, &count);
         for (unsigned int i = 0; fields && i < count; i++) {
             const char *encoding = ivar_getTypeEncoding(fields[i]);
-            if (!encoding || encoding[0] != '@') continue;
+            if (!encoding) continue;
             const char *fieldRaw = ivar_getName(fields[i]);
             NSString *field = fieldRaw
                 ? [[NSString stringWithUTF8String:fieldRaw] lowercaseString] : @"";
-            id value = object_getIvar(updates, fields[i]);
-            if (!value) continue;
-            if ([field containsString:@"removemessage"] ||
+            // Tout minuteur : après lecture, 24 h (86400 s) ou autre
+            // durée, le champ dit expiration/disparition/rétention.
+            BOOL expiryField = [field containsString:@"removemessage"] ||
                 [field containsString:@"deletemessage"] ||
                 [field containsString:@"removeitem"] ||
                 [field containsString:@"deleteitem"] ||
-                [field containsString:@"disappearing"]) {
+                [field containsString:@"disappearing"] ||
+                [field containsString:@"expir"] ||
+                [field containsString:@"retention"] ||
+                [field containsString:@"lifetime"] ||
+                [field containsString:@"timetolive"] ||
+                (([field containsString:@"ephemeral"] ||
+                  [field containsString:@"vanish"]) &&
+                 ([field containsString:@"date"] ||
+                  [field containsString:@"time"] ||
+                  [field containsString:@"duration"] ||
+                  [field containsString:@"timestamp"] ||
+                  [field containsString:@"seconds"] ||
+                  [field containsString:@"hours"]));
+            if (encoding[0] != '@') {
+                // Durée/date stockée en nombre (ex. 86400 pour 24 h) :
+                // repoussée très loin, mode/type remis à 0 (désactivé),
+                // booléen d'expiration remis à NO.
+                if (!expiryField) continue;
+                void *slot = (void *)((char *)(__bridge void *)updates +
+                                       ivar_getOffset(fields[i]));
+                BOOL modeField = [field containsString:@"mode"] ||
+                    [field containsString:@"type"] ||
+                    [field containsString:@"setting"];
+                switch (encoding[0]) {
+                    case 'd': *(double *)slot = modeField ? 0 : 4102444800.0; break;
+                    case 'f': *(float *)slot = modeField ? 0 : 4102444800.0f; break;
+                    case 'q': case 'l': *(long long *)slot = modeField ? 0 : 4102444800LL; break;
+                    case 'Q': case 'L': *(unsigned long long *)slot = modeField ? 0 : 4102444800ULL; break;
+                    case 'i': *(int *)slot = modeField ? 0 : 2147483647; break;
+                    case 'I': *(unsigned int *)slot = modeField ? 0 : 4102444800U; break;
+                    case 's': *(short *)slot = 0; break;
+                    case 'S': *(unsigned short *)slot = 0; break;
+                    case 'c': case 'B': *(char *)slot = 0; break;
+                    default: break;
+                }
+                continue;
+            }
+            id value = object_getIvar(updates, fields[i]);
+            if (!value) continue;
+            if (expiryField) {
                 object_setIvarWithStrongDefault(updates, fields[i],
                     [value isKindOfClass:[NSArray class]] ? @[] : nil);
                 continue;
@@ -290,7 +354,42 @@ static void hk_mdCoreMatch(id self, SEL _cmd, id addMessage, id deleteThread,
 // seulement si la méthode est définie par la classe, toute méthode dont
 // le nom dit remove/delete/expire/disappear/vanish/screenshot, avec
 // signature simple vérifiée (retour et nombre d'arguments).
-static BOOL HKShouldSwallow(SEL sel) {
+// Déclencheur "après lu" : Hosit a réglé la disparition des messages
+// après lecture. Le minuteur part donc d'un événement seen/read, pas
+// seulement d'une suppression par l'autre. On ne bloque cet événement
+// que dans les classes disappearing/ephemeral/vanish/expiration (pas
+// les accusés de lecture généraux, pour ne pas casser l'état "lu"),
+// ou quand le nom de la méthode dit à la fois lu et disparition.
+// Jetons read précis : "read" seul matcherait "thread".
+static BOOL HKNameSaysAfterRead(NSString *name) {
+    return [name containsString:@"afterseen"] ||
+           [name containsString:@"afterread"] ||
+           [name containsString:@"messageseen"] ||
+           [name containsString:@"seenmessage"] ||
+           [name containsString:@"messageviewed"] ||
+           [name containsString:@"viewedmessage"] ||
+           [name containsString:@"markasseen"] ||
+           [name containsString:@"markasread"] ||
+           [name containsString:@"didsee"] ||
+           [name containsString:@"didread"] ||
+           [name containsString:@"wasread"] ||
+           [name containsString:@"onseen"] ||
+           [name containsString:@"onread"];
+}
+
+// Minuteur programmé, quelle que soit la durée (24 h ou autre) :
+// Instagram peut nommer ça rétention, durée de vie, compte à rebours
+// ou minuteur de message, pas seulement expiration/disparition.
+static BOOL HKNameSaysRetention(NSString *name) {
+    return [name containsString:@"retention"] ||
+           [name containsString:@"lifetime"] ||
+           [name containsString:@"timetolive"] ||
+           [name containsString:@"countdown"] ||
+           [name containsString:@"timedmessage"] ||
+           [name containsString:@"messagetimer"];
+}
+
+static BOOL HKShouldSwallow(id self, SEL sel) {
     NSString *name = [NSStringFromSelector(sel) lowercaseString];
     HKPreferences *prefs = [HKPreferences sharedPreferences];
     if ([name containsString:@"screenshot"] && [prefs disableScreenshotAlert])
@@ -299,31 +398,60 @@ static BOOL HKShouldSwallow(SEL sel) {
         return YES;
     if (![prefs keepEphemeralMessages] && ![prefs keepViewOnceMedia])
         return NO;
-    return [name containsString:@"remove"] || [name containsString:@"delete"] ||
-           [name containsString:@"expire"] || [name containsString:@"expir"] ||
-           [name containsString:@"disappear"] || [name containsString:@"vanish"] ||
-           [name containsString:@"ephemeral"] || [name containsString:@"viewonce"] ||
-           [name containsString:@"schedule"] || [name containsString:@"register"] ||
-           [name containsString:@"start"] || [name containsString:@"begin"];
+    if ([name containsString:@"remove"] || [name containsString:@"delete"] ||
+        [name containsString:@"expire"] || [name containsString:@"expir"] ||
+        [name containsString:@"disappear"] || [name containsString:@"vanish"] ||
+        [name containsString:@"ephemeral"] || [name containsString:@"viewonce"] ||
+        HKNameSaysRetention(name) ||
+        [name containsString:@"schedule"] || [name containsString:@"register"] ||
+        [name containsString:@"start"] || [name containsString:@"begin"])
+        return YES;
+    // Après lu : événement seen/read dans une classe d'expiration.
+    if (HKNameSaysAfterRead(name) || [name containsString:@"seen"] ||
+        [name containsString:@"viewed"]) {
+        const char *raw = class_getName(object_getClass(self));
+        NSString *classLower = raw
+            ? [[NSString stringWithUTF8String:raw] lowercaseString] : @"";
+        return [classLower containsString:@"disappearing"] ||
+               [classLower containsString:@"ephemeral"] ||
+               [classLower containsString:@"vanish"] ||
+               [classLower containsString:@"expir"] ||
+               HKNameSaysRetention(classLower);
+    }
+    return NO;
 }
 static void hk_genericVoid3(id self, SEL _cmd, id a, id b, id c) {
-    if (HKShouldSwallow(_cmd)) return;
+    if (HKShouldSwallow(self, _cmd)) return;
     IMP original = HKScanOriginal(self, _cmd, NO);
     if (!original) original = HKScanOriginal(self, _cmd, YES);
     if (original) ((void (*)(id, SEL, id, id, id))original)(self, _cmd, a, b, c);
 }
 static void hk_genericVoid4(id self, SEL _cmd, id a, id b, id c, id d) {
-    if (HKShouldSwallow(_cmd)) return;
+    if (HKShouldSwallow(self, _cmd)) return;
     IMP original = HKScanOriginal(self, _cmd, NO);
     if (!original) original = HKScanOriginal(self, _cmd, YES);
     if (original) ((void (*)(id, SEL, id, id, id, id))original)(self, _cmd, a, b, c, d);
 }
 static id hk_genericId3(id self, SEL _cmd, id a, id b, id c) {
-    if (HKShouldSwallow(_cmd)) return nil;
+    if (HKShouldSwallow(self, _cmd)) return nil;
     IMP original = HKScanOriginal(self, _cmd, NO);
     if (!original) original = HKScanOriginal(self, _cmd, YES);
     if (!original) return nil;
     return ((id (*)(id, SEL, id, id, id))original)(self, _cmd, a, b, c);
+}
+static id hk_genericId4(id self, SEL _cmd, id a, id b, id c, id d) {
+    if (HKShouldSwallow(self, _cmd)) return nil;
+    IMP original = HKScanOriginal(self, _cmd, NO);
+    if (!original) original = HKScanOriginal(self, _cmd, YES);
+    if (!original) return nil;
+    return ((id (*)(id, SEL, id, id, id, id))original)(self, _cmd, a, b, c, d);
+}
+static BOOL hk_genericBool4(id self, SEL _cmd, id a, id b, id c, id d) {
+    if (HKShouldSwallow(self, _cmd)) return NO;
+    IMP original = HKScanOriginal(self, _cmd, NO);
+    if (!original) original = HKScanOriginal(self, _cmd, YES);
+    if (!original) return NO;
+    return ((BOOL (*)(id, SEL, id, id, id, id))original)(self, _cmd, a, b, c, d);
 }
 static BOOL hk_genericBool0(id self, SEL _cmd) {
     HKPreferences *prefs = [HKPreferences sharedPreferences];
@@ -348,6 +476,14 @@ static double hk_genericDouble0(id self, SEL _cmd) {
     if (!original) original = HKScanOriginal(self, _cmd, YES);
     return original ? ((double (*)(id, SEL))original)(self, _cmd) : 0;
 }
+static float hk_genericFloat0(id self, SEL _cmd) {
+    HKPreferences *prefs = [HKPreferences sharedPreferences];
+    if ([prefs keepEphemeralMessages] || [prefs keepViewOnceMedia])
+        return 4102444800.0f;
+    IMP original = HKScanOriginal(self, _cmd, NO);
+    if (!original) original = HKScanOriginal(self, _cmd, YES);
+    return original ? ((float (*)(id, SEL))original)(self, _cmd) : 0;
+}
 static NSInteger hk_genericInteger0(id self, SEL _cmd) {
     HKPreferences *prefs = [HKPreferences sharedPreferences];
     if ([prefs keepEphemeralMessages] || [prefs keepViewOnceMedia])
@@ -355,6 +491,62 @@ static NSInteger hk_genericInteger0(id self, SEL _cmd) {
     IMP original = HKScanOriginal(self, _cmd, NO);
     if (!original) original = HKScanOriginal(self, _cmd, YES);
     return original ? ((NSInteger (*)(id, SEL))original)(self, _cmd) : 0;
+}
+
+// Mode/type de disparition (énumération : désactivé, après lecture,
+// 24 h, autre durée…) : 0 = désactivé, jamais une valeur inventée.
+static NSInteger hk_genericZeroInteger0(id self, SEL _cmd) {
+    HKPreferences *prefs = [HKPreferences sharedPreferences];
+    if ([prefs keepEphemeralMessages] || [prefs keepViewOnceMedia])
+        return 0;
+    IMP original = HKScanOriginal(self, _cmd, NO);
+    if (!original) original = HKScanOriginal(self, _cmd, YES);
+    return original ? ((NSInteger (*)(id, SEL))original)(self, _cmd) : 0;
+}
+
+// Setters de minuteur : setExpirationDate:, setDisappearingDuration:
+// (86400 pour 24 h, ou toute autre durée), setMessageLifetime:…
+// Une valeur qui active/programme est avalée ; une valeur qui
+// désactive (nil, 0, NO) passe, pour ne pas casser l'arrêt du minuteur.
+static BOOL HKKeepTimerOff(void) {
+    HKPreferences *prefs = [HKPreferences sharedPreferences];
+    return [prefs keepEphemeralMessages] || [prefs keepViewOnceMedia];
+}
+static void hk_setterId1(id self, SEL _cmd, id value) {
+    if (HKKeepTimerOff() && value) return;
+    IMP original = HKScanOriginal(self, _cmd, NO);
+    if (!original) original = HKScanOriginal(self, _cmd, YES);
+    if (original) ((void (*)(id, SEL, id))original)(self, _cmd, value);
+}
+static void hk_setterDouble1(id self, SEL _cmd, double value) {
+    if (HKKeepTimerOff() && value > 0) return;
+    IMP original = HKScanOriginal(self, _cmd, NO);
+    if (!original) original = HKScanOriginal(self, _cmd, YES);
+    if (original) ((void (*)(id, SEL, double))original)(self, _cmd, value);
+}
+static void hk_setterFloat1(id self, SEL _cmd, float value) {
+    if (HKKeepTimerOff() && value > 0) return;
+    IMP original = HKScanOriginal(self, _cmd, NO);
+    if (!original) original = HKScanOriginal(self, _cmd, YES);
+    if (original) ((void (*)(id, SEL, float))original)(self, _cmd, value);
+}
+static void hk_setterInt1(id self, SEL _cmd, int value) {
+    if (HKKeepTimerOff() && value > 0) return;
+    IMP original = HKScanOriginal(self, _cmd, NO);
+    if (!original) original = HKScanOriginal(self, _cmd, YES);
+    if (original) ((void (*)(id, SEL, int))original)(self, _cmd, value);
+}
+static void hk_setterInteger1(id self, SEL _cmd, NSInteger value) {
+    if (HKKeepTimerOff() && value > 0) return;
+    IMP original = HKScanOriginal(self, _cmd, NO);
+    if (!original) original = HKScanOriginal(self, _cmd, YES);
+    if (original) ((void (*)(id, SEL, NSInteger))original)(self, _cmd, value);
+}
+static void hk_setterBool1(id self, SEL _cmd, BOOL value) {
+    if (HKKeepTimerOff() && value) return;
+    IMP original = HKScanOriginal(self, _cmd, NO);
+    if (!original) original = HKScanOriginal(self, _cmd, YES);
+    if (original) ((void (*)(id, SEL, BOOL))original)(self, _cmd, value);
 }
 
 static NSUInteger HKSelectorArity(NSString *name) {
@@ -373,7 +565,8 @@ static void HKScanOwnMethods(Class cls, BOOL classMethod, NSString *classLower) 
     BOOL schedulerClass = [classLower containsString:@"disappearing"] ||
         [classLower containsString:@"ephemeral"] ||
         [classLower containsString:@"vanish"] ||
-        [classLower containsString:@"expirationscheduler"];
+        [classLower containsString:@"expir"] ||
+        HKNameSaysRetention(classLower);
     BOOL applicatorClass = [classLower containsString:@"deltaapplicator"] ||
         [classLower containsString:@"cacheupdatesapplicator"] ||
         [classLower containsString:@"quicksync"];
@@ -409,20 +602,100 @@ static void HKScanOwnMethods(Class cls, BOOL classMethod, NSString *classLower) 
             ([lower containsString:@"ephemeral"] ||
              [lower containsString:@"disappear"] ||
              [lower containsString:@"vanish"] ||
-             [lower containsString:@"viewonce"])) {
+             [lower containsString:@"expir"] ||
+             [lower containsString:@"viewonce"] ||
+             HKNameSaysRetention(lower))) {
             HKSwizzleOwn(cls, sel, (IMP)hk_genericBool0, classMethod);
             continue;
         }
-        if (arity == 0 && [lower containsString:@"expir"]) {
+        // Mode/type de minuteur en énumération (désactivé, après
+        // lecture, 24 h, autre durée) : forcé à 0 = désactivé.
+        if (arity == 0 &&
+            (ret == 'q' || ret == 'Q' || ret == 'l' || ret == 'L' ||
+             ret == 'i' || ret == 'I') &&
+            ([lower containsString:@"disappear"] ||
+             [lower containsString:@"ephemeral"] ||
+             [lower containsString:@"vanish"] ||
+             HKNameSaysRetention(lower)) &&
+            ([lower containsString:@"mode"] ||
+             [lower containsString:@"type"] ||
+             [lower containsString:@"setting"] ||
+             [lower containsString:@"option"])) {
+            HKSwizzleOwn(cls, sel, (IMP)hk_genericZeroInteger0, classMethod);
+            continue;
+        }
+        // Date / durée d'expiration, y compris nommée disparition
+        // après lecture (disappearAfterReadDuration, vanishDate…)
+        // ou durée de vie dans une classe d'expiration.
+        BOOL expiryValue = [lower containsString:@"expir"] ||
+            (([lower containsString:@"disappear"] ||
+              [lower containsString:@"vanish"] ||
+              [lower containsString:@"ephemeral"] ||
+              HKNameSaysRetention(lower)) &&
+             ([lower containsString:@"date"] ||
+              [lower containsString:@"time"] ||
+              [lower containsString:@"timestamp"] ||
+              [lower containsString:@"duration"] ||
+              [lower containsString:@"deadline"] ||
+              [lower containsString:@"seconds"] ||
+              [lower containsString:@"hours"] ||
+              [lower containsString:@"interval"] ||
+              [lower containsString:@"ttl"] ||
+              HKNameSaysAfterRead(lower))) ||
+            [lower containsString:@"timetolive"] ||
+            (schedulerClass && [lower isEqualToString:@"ttl"]);
+        if (arity == 0 && expiryValue) {
             if (ret == '@') HKSwizzleOwn(cls, sel, (IMP)hk_genericDate0, classMethod);
-            else if (ret == 'd' || ret == 'f')
+            else if (ret == 'd')
                 HKSwizzleOwn(cls, sel, (IMP)hk_genericDouble0, classMethod);
+            else if (ret == 'f')
+                HKSwizzleOwn(cls, sel, (IMP)hk_genericFloat0, classMethod);
             else if (ret == 'q' || ret == 'Q' || ret == 'l' || ret == 'L' ||
                      ret == 'i' || ret == 'I')
                 HKSwizzleOwn(cls, sel, (IMP)hk_genericInteger0, classMethod);
             continue;
         }
-        BOOL schedulerAction = schedulerClass && arity <= 3 &&
+        // Setter de minuteur, toute durée : setExpirationDate:,
+        // setDisappearingDuration: (86400 = 24 h), setMessageLifetime:…
+        if (arity == 1 && ret == 'v' && [lower hasPrefix:@"set"] &&
+            ([lower containsString:@"expir"] ||
+             [lower containsString:@"disappear"] ||
+             [lower containsString:@"vanish"] ||
+             [lower containsString:@"ephemeral"] ||
+             [lower containsString:@"viewonce"] ||
+             HKNameSaysRetention(lower))) {
+            char *argRaw = method_copyArgumentType(methods[i], 2);
+            char arg = argRaw ? argRaw[0] : '@';
+            free(argRaw);
+            if (arg == '@')
+                HKSwizzleOwn(cls, sel, (IMP)hk_setterId1, classMethod);
+            else if (arg == 'd')
+                HKSwizzleOwn(cls, sel, (IMP)hk_setterDouble1, classMethod);
+            else if (arg == 'f')
+                HKSwizzleOwn(cls, sel, (IMP)hk_setterFloat1, classMethod);
+            else if (arg == 'B' || arg == 'c')
+                HKSwizzleOwn(cls, sel, (IMP)hk_setterBool1, classMethod);
+            else if (arg == 'i' || arg == 'I' || arg == 's' || arg == 'S')
+                HKSwizzleOwn(cls, sel, (IMP)hk_setterInt1, classMethod);
+            else if (arg == 'q' || arg == 'Q' || arg == 'l' || arg == 'L')
+                HKSwizzleOwn(cls, sel, (IMP)hk_setterInteger1, classMethod);
+            continue;
+        }
+        // Programmation d'une suppression/expiration hors classe
+        // scheduler : schedule…/timer… + mot de disparition.
+        BOOL scheduledRemoval = arity <= 4 &&
+            ([lower containsString:@"schedule"] ||
+             [lower containsString:@"timer"]) &&
+            ([lower containsString:@"expir"] ||
+             [lower containsString:@"disappear"] ||
+             [lower containsString:@"vanish"] ||
+             [lower containsString:@"delete"] ||
+             [lower containsString:@"remove"] ||
+             [lower containsString:@"ephemeral"] ||
+             HKNameSaysRetention(lower));
+        // Après lu : dans une classe d'expiration, l'événement
+        // seen/read qui démarre le minuteur est aussi avalé.
+        BOOL schedulerAction = schedulerClass && arity <= 4 &&
             ([lower containsString:@"schedule"] ||
              [lower containsString:@"expire"] ||
              [lower containsString:@"disappear"] ||
@@ -430,10 +703,24 @@ static void HKScanOwnMethods(Class cls, BOOL classMethod, NSString *classLower) 
              [lower containsString:@"delete"] ||
              [lower containsString:@"register"] ||
              [lower containsString:@"start"] ||
-             [lower containsString:@"begin"]);
-        if ((removal || screenshot || schedulerAction) && arity <= 3) {
-            if (ret == 'v') HKSwizzleOwn(cls, sel, (IMP)hk_genericVoid3, classMethod);
-            else if (ret == '@') HKSwizzleOwn(cls, sel, (IMP)hk_genericId3, classMethod);
+             [lower containsString:@"begin"] ||
+             [lower containsString:@"seen"] ||
+             [lower containsString:@"viewed"] ||
+             [lower containsString:@"timer"] ||
+             HKNameSaysRetention(lower) ||
+             HKNameSaysAfterRead(lower));
+        if ((removal || screenshot || schedulerAction || scheduledRemoval) &&
+            arity <= 4) {
+            if (ret == 'v')
+                HKSwizzleOwn(cls, sel,
+                    (IMP)(arity == 4 ? hk_genericVoid4 : hk_genericVoid3),
+                    classMethod);
+            else if (ret == '@')
+                HKSwizzleOwn(cls, sel,
+                    (IMP)(arity == 4 ? hk_genericId4 : hk_genericId3),
+                    classMethod);
+            else if (ret == 'B' || ret == 'c')
+                HKSwizzleOwn(cls, sel, (IMP)hk_genericBool4, classMethod);
             continue;
         }
         if (endPlayback && arity == 4 && ret == 'v') {

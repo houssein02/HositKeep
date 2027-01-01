@@ -78,7 +78,10 @@
     NSArray<NSString *> *keywords = @[
         @"remove", @"delete", @"ephemeral", @"vanish", @"viewonce",
         @"replay", @"screenshot", @"expire", @"disappear", @"viewmode",
-        @"applythread", @"didendplayback", @"didbeginplayback"];
+        @"applythread", @"didendplayback", @"didbeginplayback",
+        @"seen", @"afterseen", @"afterread", @"timetolive",
+        @"retention", @"lifetime", @"countdown", @"messagetimer",
+        @"timedmessage"];
     NSMutableArray<NSString *> *lines = [NSMutableArray array];
     unsigned int count = 0;
     Class *classes = objc_copyClassList(&count);
@@ -111,7 +114,9 @@
             [classLower containsString:@"ephemeral"] ||
             [classLower containsString:@"vanish"] ||
             [classLower containsString:@"viewonce"] ||
-            [classLower containsString:@"expirationscheduler"];
+            [classLower containsString:@"expir"] ||
+            [classLower containsString:@"retention"] ||
+            [classLower containsString:@"lifetime"];
         if (!useful.count && !keyClass) continue;
         [lines addObject:[NSString stringWithFormat:@"%@\n%@",
             className,
@@ -154,7 +159,7 @@
 
     self.rows = @[
         [HKSettingRow rowWithTitle:@"Garder les messages éphémères"
-                          subtitle:@"Les messages éphémères et supprimés restent affichés pour toi"
+                          subtitle:@"Éphémères, supprimés et tous minuteurs de disparition (après lecture, 24 h et autres durées) : ils restent affichés pour toi"
                                key:HKPrefKeepEphemeralMessages],
         [HKSettingRow rowWithTitle:@"Garder photos et vidéos vue unique"
                           subtitle:@"Tu peux les revoir, elles ne disparaissent pas après ouverture"
