@@ -19,6 +19,13 @@ static inline double CGRectGetMidX(CGRect r){return r.origin.x+r.size.width/2;}
 typedef void (^dispatch_block_t)(void);
 typedef long dispatch_once_t;
 static inline void dispatch_once(dispatch_once_t *p, dispatch_block_t b){ if(!*p){*p=1;b();} }
+typedef long long dispatch_time_t;
+typedef struct dispatch_queue_s *dispatch_queue_t;
+#define DISPATCH_TIME_NOW 0
+#define NSEC_PER_SEC 1000000000LL
+dispatch_time_t dispatch_time(dispatch_time_t when, long long delta);
+dispatch_queue_t dispatch_get_main_queue(void);
+void dispatch_after(dispatch_time_t when, dispatch_queue_t queue, dispatch_block_t block);
 #define NS_ASSUME_NONNULL_BEGIN
 #define NS_ASSUME_NONNULL_END
 #define NS_ENUM(_t,_n) enum _n; typedef enum _n _n; enum _n
@@ -34,12 +41,19 @@ static inline void dispatch_once(dispatch_once_t *p, dispatch_block_t b){ if(!*p
 @end
 @interface NSString : NSObject
 + (instancetype)stringWithUTF8String:(const char *)s;
++ (instancetype)stringWithFormat:(NSString *)format, ...;
 - (BOOL)isEqualToString:(NSString *)s;
 - (BOOL)containsString:(NSString *)s;
 @property (readonly) const char *UTF8String;
 @end
 @interface NSNumber : NSObject
 + (instancetype)numberWithBool:(BOOL)v;
++ (instancetype)numberWithInt:(int)v;
+@property (readonly) double doubleValue;
+@end
+@interface NSValue : NSObject
++ (instancetype)valueWithPointer:(const void *)pointer;
+@property (readonly) void *pointerValue;
 @end
 @interface NSArray<__covariant ObjectType> : NSObject
 @property (readonly) NSUInteger count;
@@ -51,6 +65,11 @@ static inline void dispatch_once(dispatch_once_t *p, dispatch_block_t b){ if(!*p
 @end
 @interface NSDictionary<KeyType, ObjectType> : NSObject
 + (instancetype)dictionaryWithObjects:(const id *)objects forKeys:(const id *)keys count:(NSUInteger)count;
+- (ObjectType)objectForKeyedSubscript:(KeyType)key;
+@end
+@interface NSMutableDictionary<KeyType, ObjectType> : NSDictionary<KeyType, ObjectType>
++ (instancetype)dictionary;
+- (void)setObject:(ObjectType)object forKeyedSubscript:(KeyType)key;
 @end
 @interface NSSet<ObjectType> : NSObject
 @property (readonly) NSUInteger count;
@@ -83,4 +102,6 @@ void NSLog(NSString *format, ...);
 typedef struct objc_class *Class;
 typedef struct objc_selector *SEL;
 SEL sel_registerName(const char *);
+NSString *NSStringFromClass(Class cls);
+NSString *NSStringFromSelector(SEL sel);
 #endif
