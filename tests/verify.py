@@ -65,14 +65,14 @@ settings_m = read("src/HKSettingsViewController.m")
 
 # 2. Compatibilité entre fichiers
 keys = ["HKPrefKeepEphemeralMessages", "HKPrefKeepViewOnceMedia",
-        "HKPrefDisableScreenshotAlert"]
+        "HKPrefDisableScreenshotAlert", "HKPrefSafeMode"]
 for key in keys:
     check(f"clé déclarée {key}", key in prefs_h)
     check(f"clé définie {key}", key in prefs_m)
     check(f"clé dans les réglages {key}", key in settings_m)
     check(f"défaut activé {key}", f"{key}: @YES" in prefs_m)
 
-for getter in ["keepEphemeralMessages", "keepViewOnceMedia", "disableScreenshotAlert"]:
+for getter in ["keepEphemeralMessages", "keepViewOnceMedia", "disableScreenshotAlert", "safeMode"]:
     check(f"getter {getter} déclaré", getter in prefs_h)
     check(f"getter {getter} utilisé dans les hooks", getter in tweak)
 
@@ -164,9 +164,9 @@ check("après lu : actions 4 arguments / retour BOOL",
       and "arity <= 4" in tweak)
 # Theos/clang refuse un ternaire entre fonctions d'arités différentes
 # casté seulement de l'extérieur : chaque branche doit être (IMP).
-check("ternaires IMP arity 4/3 castés par branche",
-      "(arity == 4 ? (IMP)hk_genericVoid4 : (IMP)hk_genericVoid3)" in tweak
-      and "(arity == 4 ? (IMP)hk_genericId4 : (IMP)hk_genericId3)" in tweak
+check("trampolines arité exacte, aucun argument lu en trop",
+      "hk_genericVoid0" in tweak and "hk_genericVoid1" in tweak
+      and "hk_genericId0" in tweak and "hk_genericBoolAction0" in tweak
       and "(IMP)(arity == 4 ?" not in tweak)
 check("après lu : diagnostic seen et réglage libellé",
       "afterseen" in settings_m
@@ -183,8 +183,8 @@ check("tous minuteurs : setters date/durée avalés, désactivation passe",
       and "method_copyArgumentType" in tweak)
 check("tous minuteurs : mode énumération forcé désactivé",
       "hk_genericZeroInteger0" in tweak)
-check("tous minuteurs : champs numériques et clés dictionnaire désamorcés",
-      "ivar_getOffset" in tweak and "NSMutableDictionary" in tweak
+check("désamorçage sans écriture mémoire ni clés dictionnaire",
+      "ivar_getOffset" not in tweak and "removeObjectForKey" not in tweak
       and "86400" in tweak)
 check("tous minuteurs : programmation hors scheduler",
       "scheduledRemoval" in tweak)
@@ -202,10 +202,37 @@ check("état des hooks dans le diagnostic",
       and "hk_activitySwallowed" in tweak
       and "Classes clés présentes" in tweak)
 
-# Réglages : appui long profil, 3 interrupteurs
+# Fermeture à la connexion (Instagram déchiffré propre, sans tweak OK,
+# RyukGram déjà connecté OK) : rien avant l'écran principal, mode sûr
+# par défaut, signatures strictes, registre protégé entre threads.
+ctor = tweak[tweak.index("__attribute__((constructor))"):]
+check("constructeur observateurs seulement, aucun hook",
+      "HKInstallHooks();" not in ctor and "HKStartGateRetry" in ctor)
+check("hooks seulement après connexion (barre d'onglets visible)",
+      "HKMainUIReady" in tweak and "hk_mainUISeen" in tweak
+      and "if (!HKMainUIReady()) return NO" in tweak
+      and "HKRetryUntilMainUI" in tweak)
+check("mode sûr par défaut, classes exactes seulement",
+      "HKPrefSafeMode: @YES" in prefs_m and "exactGeneric" in tweak
+      and "HKIsExactScheduler" in tweak and "Mode sûr" in settings_m)
+check("registre origine protégé entre threads",
+      "pthread_mutex_lock(&hk_scanLock)" in tweak)
+check("signature générique stricte arguments objets",
+      "HKMethodArgsAreObjects" in tweak
+      and "method_copyArgumentType" in tweak)
+check("désamorçage objets Swift jamais touchés, exception contenue",
+      'hasPrefix:@"_Tt"' in tweak and "@try" in tweak
+      and "mayMutate" in tweak)
+check("init capture ne retourne jamais nil",
+      "disableScreenshotAlert]) return nil" not in tweak
+      and "hk_eventLoggerEndPlayback" in tweak)
+check("getter date seulement date/deadline, bool sans expir nu",
+      'containsString:@"deadline"' in tweak)
+
+# Réglages : appui long profil, interrupteurs
 check("appui long 0,5 s", "minimumPressDuration = 0.5" in tweak)
 check("bouton profil détecté", 'containsString:@"profile"' in tweak)
-check("3 lignes de réglages", settings_m.count("[HKSettingRow rowWithTitle:") == 3)
+check("4 lignes de réglages", settings_m.count("[HKSettingRow rowWithTitle:") == 4)
 check("interrupteurs UISwitch", "UISwitch" in settings_m)
 check("présentation réglages", "presentFromWindow" in settings_m)
 
