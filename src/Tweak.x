@@ -166,67 +166,86 @@ static NSInteger hk_scanViewMode(id self, SEL _cmd) {
 // mentions 450.1/456) : la suppression arrive par les applicators Iris/cache
 // ou par MDCoreDelta (MSYS), pas seulement par les fabriques SCInsta 418.
 // Aucune source publique 460 fermée (RyukGram/Regram) ne donne ses classes.
-static void HKDefuseThreadUpdates(id updates, NSInteger depth) {
-    if (!updates || depth > 4) return;
+// Désamorçage renforcé (Instagram 460, captures Hosit :
+// IGDirectRealtimeIrisDeltaApplicator
+// _applyThreadUpdates:appliedInMemoryBlock: présent, mais les messages
+// disparaissaient encore : la structure des updates a changé, le seul
+// ivar _removeMessages_messageKeys ne suffit plus). Parcours borné avec
+// anti-cycle, seulement dans les objets Direct/Message/Thread/Delta/
+// Update, vidage de tout champ remove/delete/disappearing, retrait des
+// éléments Delete/Remove des tableaux modifiables.
+static void HKDefuseRec(id updates, NSInteger depth, NSMutableSet *seen) {
+    if (!updates || depth > 6) return;
+    if ([updates isKindOfClass:[NSString class]] ||
+        [updates isKindOfClass:[NSNumber class]] ||
+        [updates isKindOfClass:[NSDate class]]) return;
+    NSValue *identity = [NSValue valueWithPointer:(const void *)updates];
+    if ([seen containsObject:identity]) return;
+    [seen addObject:identity];
+    if ([updates isKindOfClass:[NSMutableArray class]]) {
+        for (id element in [NSArray arrayWithArray:(NSArray *)updates]) {
+            const char *elementName = class_getName(object_getClass(element));
+            NSString *lower = elementName
+                ? [[NSString stringWithUTF8String:elementName] lowercaseString] : @"";
+            if ([lower containsString:@"deletemessage"] ||
+                [lower containsString:@"removemessage"] ||
+                [lower containsString:@"messagedeletion"]) {
+                [(NSMutableArray *)updates removeObject:element];
+            } else {
+                HKDefuseRec(element, depth + 1, seen);
+            }
+        }
+        return;
+    }
     if ([updates isKindOfClass:[NSArray class]] ||
         [updates isKindOfClass:[NSSet class]]) {
-        for (id element in updates) HKDefuseThreadUpdates(element, depth + 1);
+        for (id element in updates) HKDefuseRec(element, depth + 1, seen);
         return;
     }
     if ([updates isKindOfClass:[NSDictionary class]]) {
         for (id element in [(NSDictionary *)updates allValues])
-            HKDefuseThreadUpdates(element, depth + 1);
+            HKDefuseRec(element, depth + 1, seen);
         return;
     }
+    const char *rawName = class_getName(object_getClass(updates));
+    NSString *className = rawName ? [NSString stringWithUTF8String:rawName] : @"";
+    if (![className containsString:@"Direct"] &&
+        ![className containsString:@"MDCore"] &&
+        ![className containsString:@"Message"] &&
+        ![className containsString:@"Thread"] &&
+        ![className containsString:@"Delta"] &&
+        ![className containsString:@"Update"]) return;
     Class cls = object_getClass(updates);
-    Ivar keysIvar = class_getInstanceVariable(cls, "_removeMessages_messageKeys");
-    if (keysIvar) {
-        id keys = object_getIvar(updates, keysIvar);
-        if ([keys isKindOfClass:[NSArray class]] && [(NSArray *)keys count] > 0) {
-            object_setIvarWithStrongDefault(updates, keysIvar, @[]);
+    while (cls && cls != [NSObject class]) {
+        unsigned int count = 0;
+        Ivar *fields = class_copyIvarList(cls, &count);
+        for (unsigned int i = 0; fields && i < count; i++) {
+            const char *encoding = ivar_getTypeEncoding(fields[i]);
+            if (!encoding || encoding[0] != '@') continue;
+            const char *fieldRaw = ivar_getName(fields[i]);
+            NSString *field = fieldRaw
+                ? [[NSString stringWithUTF8String:fieldRaw] lowercaseString] : @"";
+            id value = object_getIvar(updates, fields[i]);
+            if (!value) continue;
+            if ([field containsString:@"removemessage"] ||
+                [field containsString:@"deletemessage"] ||
+                [field containsString:@"removeitem"] ||
+                [field containsString:@"deleteitem"] ||
+                [field containsString:@"disappearing"]) {
+                object_setIvarWithStrongDefault(updates, fields[i],
+                    [value isKindOfClass:[NSArray class]] ? @[] : nil);
+                continue;
+            }
+            HKDefuseRec(value, depth + 1, seen);
         }
-        return;
+        if (fields) free(fields);
+        cls = class_getSuperclass(cls);
     }
-    Ivar messageUpdate = class_getInstanceVariable(cls, "_messageUpdate");
-    if (messageUpdate) {
-        HKDefuseThreadUpdates(object_getIvar(updates, messageUpdate), depth + 1);
-        return;
-    }
-    id nested = nil;
-    @try { nested = [updates valueForKey:@"threadUpdates"]; } @catch (id e) {}
-    if (nested && nested != updates) {
-        HKDefuseThreadUpdates(nested, depth + 1);
-        return;
-    }
-    BOOL followed = NO;
-    unsigned int count = 0;
-    Ivar *fields = class_copyIvarList(cls, &count);
-    for (unsigned int i = 0; fields && i < count; i++) {
-        const char *encoding = ivar_getTypeEncoding(fields[i]);
-        if (!encoding || encoding[0] != '@') continue;
-        if (!strstr(encoding, "MessageUpdate") && !strstr(encoding, "ThreadUpdate")) continue;
-        followed = YES;
-        HKDefuseThreadUpdates(object_getIvar(updates, fields[i]), depth + 1);
-    }
-    if (fields) free(fields);
-    if (followed) return;
-    unsigned int methodCount = 0;
-    Method *methods = class_copyMethodList(cls, &methodCount);
-    for (unsigned int i = 0; methods && i < methodCount; i++) {
-        SEL selector = method_getName(methods[i]);
-        NSString *name = NSStringFromSelector(selector);
-        if ([name containsString:@":"]) continue;
-        if (![name containsString:@"pdate"]) continue;
-        char *returnType = method_copyReturnType(methods[i]);
-        BOOL returnsObject = returnType && returnType[0] == '@';
-        free(returnType);
-        if (!returnsObject) continue;
-        id value = nil;
-        IMP imp = method_getImplementation(methods[i]);
-        @try { value = ((id (*)(id, SEL))imp)(updates, selector); } @catch (id e) {}
-        if (value && value != updates) HKDefuseThreadUpdates(value, depth + 1);
-    }
-    if (methods) free(methods);
+}
+
+static void HKDefuseThreadUpdates(id updates, NSInteger depth) {
+    (void)depth;
+    HKDefuseRec(updates, 0, [NSMutableSet set]);
 }
 
 static void hk_apply1(id self, SEL _cmd, id updates) {
@@ -261,6 +280,169 @@ static void hk_mdCoreMatch(id self, SEL _cmd, id addMessage, id deleteThread,
         self, _cmd, addMessage, deleteThread, createReaction, deleteMessage, deleteReaction);
 }
 
+
+// Hooks génériques Instagram 460, à partir des classes réelles des
+// captures de Hosit : IGDirectCacheDisappearingMessagesExpirationScheduler
+// (expiration locale des éphémères), IGDirectCache,
+// IGDirectQuickSyncDeltaApplicator, IGDirectMDCoreDeltaOrchestratorProvider,
+// IGDirectVisualMessageViewerEventLogger (screenshot / fin de lecture).
+// Aucun sélecteur 460 public : on hooke donc, de façon défensive et
+// seulement si la méthode est définie par la classe, toute méthode dont
+// le nom dit remove/delete/expire/disappear/vanish/screenshot, avec
+// signature simple vérifiée (retour et nombre d'arguments).
+static BOOL HKShouldSwallow(SEL sel) {
+    NSString *name = [NSStringFromSelector(sel) lowercaseString];
+    HKPreferences *prefs = [HKPreferences sharedPreferences];
+    if ([name containsString:@"screenshot"] && [prefs disableScreenshotAlert])
+        return YES;
+    if ([name containsString:@"didendplayback"] && [prefs keepViewOnceMedia])
+        return YES;
+    if (![prefs keepEphemeralMessages] && ![prefs keepViewOnceMedia])
+        return NO;
+    return [name containsString:@"remove"] || [name containsString:@"delete"] ||
+           [name containsString:@"expire"] || [name containsString:@"expir"] ||
+           [name containsString:@"disappear"] || [name containsString:@"vanish"] ||
+           [name containsString:@"ephemeral"] || [name containsString:@"viewonce"] ||
+           [name containsString:@"schedule"] || [name containsString:@"register"] ||
+           [name containsString:@"start"] || [name containsString:@"begin"];
+}
+static void hk_genericVoid3(id self, SEL _cmd, id a, id b, id c) {
+    if (HKShouldSwallow(_cmd)) return;
+    IMP original = HKScanOriginal(self, _cmd, NO);
+    if (!original) original = HKScanOriginal(self, _cmd, YES);
+    if (original) ((void (*)(id, SEL, id, id, id))original)(self, _cmd, a, b, c);
+}
+static void hk_genericVoid4(id self, SEL _cmd, id a, id b, id c, id d) {
+    if (HKShouldSwallow(_cmd)) return;
+    IMP original = HKScanOriginal(self, _cmd, NO);
+    if (!original) original = HKScanOriginal(self, _cmd, YES);
+    if (original) ((void (*)(id, SEL, id, id, id, id))original)(self, _cmd, a, b, c, d);
+}
+static id hk_genericId3(id self, SEL _cmd, id a, id b, id c) {
+    if (HKShouldSwallow(_cmd)) return nil;
+    IMP original = HKScanOriginal(self, _cmd, NO);
+    if (!original) original = HKScanOriginal(self, _cmd, YES);
+    if (!original) return nil;
+    return ((id (*)(id, SEL, id, id, id))original)(self, _cmd, a, b, c);
+}
+static BOOL hk_genericBool0(id self, SEL _cmd) {
+    HKPreferences *prefs = [HKPreferences sharedPreferences];
+    if ([prefs keepEphemeralMessages] || [prefs keepViewOnceMedia]) return NO;
+    IMP original = HKScanOriginal(self, _cmd, NO);
+    if (!original) original = HKScanOriginal(self, _cmd, YES);
+    return original ? ((BOOL (*)(id, SEL))original)(self, _cmd) : NO;
+}
+static id hk_genericDate0(id self, SEL _cmd) {
+    HKPreferences *prefs = [HKPreferences sharedPreferences];
+    if ([prefs keepEphemeralMessages] || [prefs keepViewOnceMedia])
+        return [NSDate distantFuture];
+    IMP original = HKScanOriginal(self, _cmd, NO);
+    if (!original) original = HKScanOriginal(self, _cmd, YES);
+    return original ? ((id (*)(id, SEL))original)(self, _cmd) : nil;
+}
+static double hk_genericDouble0(id self, SEL _cmd) {
+    HKPreferences *prefs = [HKPreferences sharedPreferences];
+    if ([prefs keepEphemeralMessages] || [prefs keepViewOnceMedia])
+        return 4102444800.0; // 2100-01-01, expiration repoussée
+    IMP original = HKScanOriginal(self, _cmd, NO);
+    if (!original) original = HKScanOriginal(self, _cmd, YES);
+    return original ? ((double (*)(id, SEL))original)(self, _cmd) : 0;
+}
+static NSInteger hk_genericInteger0(id self, SEL _cmd) {
+    HKPreferences *prefs = [HKPreferences sharedPreferences];
+    if ([prefs keepEphemeralMessages] || [prefs keepViewOnceMedia])
+        return 4102444800LL;
+    IMP original = HKScanOriginal(self, _cmd, NO);
+    if (!original) original = HKScanOriginal(self, _cmd, YES);
+    return original ? ((NSInteger (*)(id, SEL))original)(self, _cmd) : 0;
+}
+
+static NSUInteger HKSelectorArity(NSString *name) {
+    NSUInteger arity = 0;
+    for (NSUInteger i = 0; i < name.length; i++)
+        if ([name characterAtIndex:i] == ':') arity++;
+    return arity;
+}
+
+// Balaie les méthodes propres d'une classe et hooke celles qui disent
+// suppression / expiration / vue unique / capture, signature vérifiée.
+static void HKScanOwnMethods(Class cls, BOOL classMethod, NSString *classLower) {
+    Class target = classMethod ? object_getClass(cls) : cls;
+    unsigned int count = 0;
+    Method *methods = class_copyMethodList(target, &count);
+    BOOL schedulerClass = [classLower containsString:@"disappearing"] ||
+        [classLower containsString:@"ephemeral"] ||
+        [classLower containsString:@"vanish"] ||
+        [classLower containsString:@"expirationscheduler"];
+    BOOL applicatorClass = [classLower containsString:@"deltaapplicator"] ||
+        [classLower containsString:@"cacheupdatesapplicator"] ||
+        [classLower containsString:@"quicksync"];
+    for (unsigned int i = 0; methods && i < count; i++) {
+        SEL sel = method_getName(methods[i]);
+        NSString *name = NSStringFromSelector(sel);
+        NSString *lower = [name lowercaseString];
+        if ([lower hasPrefix:@"init"] || [lower isEqualToString:@"dealloc"] ||
+            [lower isEqualToString:@"viewmode"]) continue;
+        NSUInteger arity = HKSelectorArity(name);
+        char *returnRaw = method_copyReturnType(methods[i]);
+        char ret = returnRaw ? returnRaw[0] : 'v';
+        free(returnRaw);
+        BOOL removal = [lower containsString:@"removemessage"] ||
+            [lower containsString:@"deletemessage"] ||
+            [lower containsString:@"removeitem"] ||
+            [lower containsString:@"deleteitem"] ||
+            [lower containsString:@"expire"] ||
+            [lower containsString:@"disappear"] ||
+            [lower containsString:@"vanish"];
+        BOOL screenshot = [lower containsString:@"screenshot"];
+        BOOL endPlayback = [lower containsString:@"didendplayback"];
+        if (applicatorClass && arity >= 1 && arity <= 3 && ret == 'v' &&
+            [lower containsString:@"apply"] &&
+            ([lower containsString:@"thread"] || [lower containsString:@"delta"] ||
+             [lower containsString:@"update"])) {
+            IMP imp = arity == 1 ? (IMP)hk_apply1
+                    : arity == 2 ? (IMP)hk_apply2 : (IMP)hk_apply3;
+            HKSwizzleOwn(cls, sel, imp, classMethod);
+            continue;
+        }
+        if (arity == 0 && (ret == 'B' || ret == 'c') &&
+            ([lower containsString:@"ephemeral"] ||
+             [lower containsString:@"disappear"] ||
+             [lower containsString:@"vanish"] ||
+             [lower containsString:@"viewonce"])) {
+            HKSwizzleOwn(cls, sel, (IMP)hk_genericBool0, classMethod);
+            continue;
+        }
+        if (arity == 0 && [lower containsString:@"expir"]) {
+            if (ret == '@') HKSwizzleOwn(cls, sel, (IMP)hk_genericDate0, classMethod);
+            else if (ret == 'd' || ret == 'f')
+                HKSwizzleOwn(cls, sel, (IMP)hk_genericDouble0, classMethod);
+            else if (ret == 'q' || ret == 'Q' || ret == 'l' || ret == 'L' ||
+                     ret == 'i' || ret == 'I')
+                HKSwizzleOwn(cls, sel, (IMP)hk_genericInteger0, classMethod);
+            continue;
+        }
+        BOOL schedulerAction = schedulerClass && arity <= 3 &&
+            ([lower containsString:@"schedule"] ||
+             [lower containsString:@"expire"] ||
+             [lower containsString:@"disappear"] ||
+             [lower containsString:@"remove"] ||
+             [lower containsString:@"delete"] ||
+             [lower containsString:@"register"] ||
+             [lower containsString:@"start"] ||
+             [lower containsString:@"begin"]);
+        if ((removal || screenshot || schedulerAction) && arity <= 3) {
+            if (ret == 'v') HKSwizzleOwn(cls, sel, (IMP)hk_genericVoid3, classMethod);
+            else if (ret == '@') HKSwizzleOwn(cls, sel, (IMP)hk_genericId3, classMethod);
+            continue;
+        }
+        if (endPlayback && arity == 4 && ret == 'v') {
+            HKSwizzleOwn(cls, sel, (IMP)hk_genericVoid4, classMethod);
+        }
+    }
+    if (methods) free(methods);
+}
+
 // Cause probable de l'échec chez Hosit : les classes Direct
 // d'Instagram sont chargées à la demande, après le lancement. Les
 // hooks posés au constructeur et à DidFinishLaunching ne les
@@ -283,7 +465,10 @@ static void HKScanDirectClasses(void) {
                 (IMP)hk_mdCoreMatch, NO);
             continue;
         }
-        if (!strstr(name, "Direct")) continue;
+        if (!strstr(name, "Direct") && !strstr(name, "MDCore")) continue;
+        NSString *classLower = [[NSString stringWithUTF8String:name] lowercaseString];
+        HKScanOwnMethods(classes[i], NO, classLower);
+        HKScanOwnMethods(classes[i], YES, classLower);
         HKSwizzleOwn(classes[i], removeItem, (IMP)hk_scanRemove, YES);
         HKSwizzleOwn(classes[i], removeMessage, (IMP)hk_scanRemove, YES);
         if (strstr(name, "VisualMessage") ||
@@ -459,6 +644,14 @@ static void HKInstallHooks(void) {
     HKSwizzle(HKClass(@"IGDirectVisualMessageReportService"),
               @selector(visualMessageViewerController:didDetectScreenshotForVisualMessage:atIndex:),
               (IMP)hk_detectScreenshotReport, &hk_orig_detectScreenshotReport, NO);
+    // Classe réelle Instagram 460 (capture Hosit) : journal capture et
+    // fin de lecture vue unique.
+    HKSwizzleOwn(HKClass(@"IGDirectVisualMessageViewerEventLogger"),
+        @selector(visualMessageViewerController:didDetectScreenshotForVisualMessage:atIndex:),
+        (IMP)hk_genericVoid3, NO);
+    HKSwizzleOwn(HKClass(@"IGDirectVisualMessageViewerEventLogger"),
+        @selector(visualMessageViewerController:didEndPlaybackForVisualMessage:atIndex:mediaCurrentTime:forNavType:),
+        (IMP)hk_genericVoid4, NO);
     HKSwizzle(HKClass(@"IGDirectVisualMessageScreenshotSafetyLogger"),
               @selector(initWithUserSession:entryPoint:),
               (IMP)hk_screenshotLoggerInit, &hk_orig_screenshotLoggerInit, NO);

@@ -71,52 +71,71 @@
 // sélecteurs connus présents, pour capture d'écran de Hosit (Instagram 460,
 // aucune source publique ne donne ses classes fermées RyukGram/Regram).
 - (NSArray<NSString *> *)buildDiagnosticLines {
-    NSArray<NSString *> *selectors = @[
-        @"removeItemWithMessageId:", @"removeMessageWithMessageId:",
-        @"viewMode", @"_applyThreadUpdates:",
-        @"_applyThreadUpdates:appliedInMemoryBlock:",
-        @"_applyThreadUpdates:completion:",
-        @"_applyThreadUpdates:completion:userAccess:",
-        @"matchAddMessageDelta:deleteThreadDelta:createReactionDelta:deleteMessageDelta:deleteReactionDelta:",
-        @"removeMessageWithClientContext:", @"removeMessageWithServerId:",
-        @"removeMessage:", @"removeMessageWithId:",
-        @"removeMessageWithId:fromThreadId:",
-        @"removeMessageWithServerId:fromThreadId:",
-        @"visualMessageViewerController:didDetectScreenshotForVisualMessage:atIndex:",
-        @"visualMessageViewerController:didBeginPlaybackForVisualMessage:atIndex:",
-        @"visualMessageViewerController:didEndPlaybackForVisualMessage:atIndex:mediaCurrentTime:forNavType:"];
+    // Diagnostic ciblé : seulement les classes avec sélecteurs utiles ou
+    // méthodes contenant un mot-clé suppression/expiration/vue unique/
+    // capture. Avant : liste triée plafonnée à 120, presque tout en
+    // lignes inutiles, les classes utiles hors liste.
+    NSArray<NSString *> *keywords = @[
+        @"remove", @"delete", @"ephemeral", @"vanish", @"viewonce",
+        @"replay", @"screenshot", @"expire", @"disappear", @"viewmode",
+        @"applythread", @"didendplayback", @"didbeginplayback"];
     NSMutableArray<NSString *> *lines = [NSMutableArray array];
     unsigned int count = 0;
     Class *classes = objc_copyClassList(&count);
     for (unsigned int i = 0; classes && i < count; i++) {
         const char *raw = class_getName(classes[i]);
         if (!raw) continue;
-        BOOL relevant = strstr(raw, "Direct") || strcmp(raw, "MDCoreDelta") == 0;
-        if (!relevant) continue;
-        NSMutableArray<NSString *> *present = [NSMutableArray array];
-        for (NSString *name in selectors) {
-            SEL sel = NSSelectorFromString(name);
-            if (class_getInstanceMethod(classes[i], sel) ||
-                class_getClassMethod(classes[i], sel)) {
-                [present addObject:name];
+        if (!strstr(raw, "Direct") && strcmp(raw, "MDCoreDelta") != 0 &&
+            !strstr(raw, "MDCore")) continue;
+        NSMutableArray<NSString *> *useful = [NSMutableArray array];
+        for (int pass = 0; pass < 2; pass++) {
+            Class target = pass ? object_getClass(classes[i]) : classes[i];
+            unsigned int methodCount = 0;
+            Method *methods = class_copyMethodList(target, &methodCount);
+            for (unsigned int j = 0; methods && j < methodCount; j++) {
+                NSString *name = NSStringFromSelector(method_getName(methods[j]));
+                NSString *lower = [name lowercaseString];
+                for (NSString *keyword in keywords) {
+                    if ([lower containsString:keyword]) {
+                        [useful addObject:(pass
+                            ? [NSString stringWithFormat:@"+%@", name] : name)];
+                        break;
+                    }
+                }
             }
+            if (methods) free(methods);
         }
-        BOOL keyClass = strstr(raw, "Applicator") || strstr(raw, "VisualMessage") ||
-            strstr(raw, "MessageUpdate") || strstr(raw, "Iris") ||
-            strstr(raw, "PublishedMessage") || strstr(raw, "DirectCache") ||
-            strstr(raw, "ThreadDelta") || strcmp(raw, "MDCoreDelta") == 0;
-        if (!present.count && !keyClass) continue;
+        NSString *className = [NSString stringWithUTF8String:raw];
+        NSString *classLower = [className lowercaseString];
+        BOOL keyClass = [classLower containsString:@"disappearing"] ||
+            [classLower containsString:@"ephemeral"] ||
+            [classLower containsString:@"vanish"] ||
+            [classLower containsString:@"viewonce"] ||
+            [classLower containsString:@"expirationscheduler"];
+        if (!useful.count && !keyClass) continue;
         [lines addObject:[NSString stringWithFormat:@"%@\n%@",
-            [NSString stringWithUTF8String:raw],
-            present.count ? [present componentsJoinedByString:@", "]
-                          : @"aucun sélecteur connu"]];
-        if (lines.count >= 120) break;
+            className,
+            useful.count ? [useful componentsJoinedByString:@", "]
+                         : @"(classe clé, aucune méthode mot-clé)"]];
     }
     if (classes) free(classes);
-    if (!lines.count) {
-        [lines addObject:@"Aucune classe Direct chargée\nOuvre tes messages, reviens ici, capture"];
+    NSArray<NSString *> *sorted = [lines sortedArrayUsingSelector:@selector(compare:)];
+    NSMutableArray<NSString *> *result = [NSMutableArray array];
+    [result addObject:[NSString stringWithFormat:
+        @"%lu classes utiles — bouton Copier en haut à gauche, colle le texte dans le chat",
+        (unsigned long)sorted.count]];
+    NSUInteger limit = sorted.count < 400 ? sorted.count : 400;
+    for (NSUInteger i = 0; i < limit; i++) [result addObject:sorted[i]];
+    if (!sorted.count) {
+        [result addObject:@"Aucune classe utile chargée\nOuvre tes messages, reviens ici, copie"];
     }
-    return [lines sortedArrayUsingSelector:@selector(compare:)];
+    return result;
+}
+
+- (void)copyDiagnostic:(UIBarButtonItem *)sender {
+    [UIPasteboard generalPasteboard].string =
+        [self.diagnosticLines componentsJoinedByString:@"\n\n"];
+    sender.title = @"Copié ✓";
 }
 
 - (void)viewDidLoad {
@@ -127,6 +146,11 @@
         [[UIBarButtonItem alloc] initWithBarButtonSystemItem:UIBarButtonSystemItemDone
                                                       target:self
                                                       action:@selector(closeTapped)];
+    self.navigationItem.leftBarButtonItem =
+        [[UIBarButtonItem alloc] initWithTitle:@"Copier"
+                                         style:UIBarButtonItemStylePlain
+                                        target:self
+                                        action:@selector(copyDiagnostic:)];
 
     self.rows = @[
         [HKSettingRow rowWithTitle:@"Garder les messages éphémères"
@@ -166,9 +190,9 @@
 
 - (NSString *)tableView:(UITableView *)tableView titleForFooterInSection:(NSInteger)section {
     if (section == 1) {
-        return @"Ouvre d'abord tes messages Instagram, puis reviens ici et "
-               @"envoie une capture de cette liste. Aucune donnée envoyée "
-               @"par l'application.";
+        return @"Ouvre d'abord tes messages Instagram, puis reviens ici, "
+               @"touche Copier en haut à gauche et colle le texte dans le "
+               @"chat. Aucune donnée envoyée par l'application.";
     }
     return @"Active ou désactive chaque fonction. Le changement est immédiat, "
            @"sans redémarrer Instagram. Réglages : appui long sur le bouton "
