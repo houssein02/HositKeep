@@ -46,7 +46,7 @@ jobs:
           # Refuser toute dylib liée à CydiaSubstrate : absent dans une
           # application injectée sans jailbreak, Instagram se fermait
           # tout de suite à l'ouverture.
-          if otool -L artefact/HositKeep.dylib | grep -qi substrate; then
+          if otool -L artefact/HositKeep.dylib | tail -n +2 | grep -qi substrate; then
             echo "ERREUR: dylib liée à CydiaSubstrate, injection GBox impossible"
             exit 1
           fi
