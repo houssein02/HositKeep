@@ -98,6 +98,20 @@ check("méthode vérifiée avant hook", "class_getInstanceMethod" in tweak
 check("constructeur dylib", "__attribute__((constructor))" in tweak)
 check("réessai après lancement application",
       "UIApplicationDidFinishLaunchingNotification" in tweak)
+# Cause probable échec chez Hosit : classes Direct chargées à la
+# demande après le lancement, hooks posés trop tôt jamais installés.
+check("balayage classes Direct chargées tard",
+      "objc_copyClassList" in tweak and "HKScanDirectClasses" in tweak)
+check("hook seulement méthode définie par la classe",
+      "class_copyMethodList" in tweak and "HKSwizzleOwn" in tweak)
+check("sélecteurs réels SCInsta balayés",
+      "removeItemWithMessageId:" in tweak
+      and "removeMessageWithMessageId:" in tweak
+      and "@selector(viewMode)" in tweak)
+check("réessai retour premier plan",
+      "UIApplicationDidBecomeActiveNotification" in tweak)
+check("réessais différés uniques", "dispatch_after" in tweak)
+check("registre origine par classe", "hk_scanOriginals" in tweak)
 
 # Réglages : appui long profil, 3 interrupteurs
 check("appui long 0,5 s", "minimumPressDuration = 0.5" in tweak)
