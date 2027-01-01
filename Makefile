@@ -13,6 +13,6 @@ LIBRARY_NAME = HositKeep
 HositKeep_FILES = src/Tweak.x src/HKPreferences.m src/HKSettingsViewController.m
 HositKeep_FRAMEWORKS = UIKit Foundation
 HositKeep_CFLAGS = -fobjc-arc -Wall -Wextra -Wno-unused-parameter
-HositKeep_INSTALL_PATH = /Library/MobileSubstrate/DynamicLibraries
+HositKeep_INSTALL_PATH = /usr/lib
 
 include $(THEOS_MAKE_PATH)/library.mk
