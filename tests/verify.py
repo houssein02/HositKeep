@@ -126,6 +126,27 @@ check("diagnostic réglages classes Direct",
       "buildDiagnosticLines" in settings_m and "objc_copyClassList" in settings_m
       and "Diagnostic Instagram" in settings_m)
 check("diagnostic sans réseau", "NSURLSession" not in settings_m)
+# Classes réelles Instagram 460 (captures diagnostic Hosit)
+for cls in ["IGDirectCacheDisappearingMessagesExpirationScheduler",
+            "IGDirectVisualMessageViewerEventLogger",
+            "IGDirectQuickSyncDeltaApplicator", "IGDirectCache"]:
+    check(f"classe 460 {cls}", cls in tweak or cls in settings_m or cls in tweak)
+check("scheduler expiration hooké générique",
+      "expirationscheduler" in tweak and "HKScanOwnMethods" in tweak)
+check("event logger screenshot 460",
+      'HKClass(@"IGDirectVisualMessageViewerEventLogger")' in tweak
+      and "didEndPlaybackForVisualMessage" in tweak)
+check("hooks génériques signature vérifiée",
+      "method_copyReturnType" in tweak and "HKSelectorArity" in tweak
+      and "hk_genericVoid3" in tweak and "hk_genericBool0" in tweak)
+check("désamorçage anti-cycle champs remove",
+      "HKDefuseRec" in tweak and "NSMutableSet" in tweak)
+check("diagnostic ciblé mots-clés",
+      "viewonce" in settings_m and "screenshot" in settings_m
+      and "aucun sélecteur connu" not in settings_m)
+check("diagnostic bouton copier",
+      "copyDiagnostic" in settings_m and "UIPasteboard" in settings_m
+      and "Copier" in settings_m)
 
 # Réglages : appui long profil, 3 interrupteurs
 check("appui long 0,5 s", "minimumPressDuration = 0.5" in tweak)
