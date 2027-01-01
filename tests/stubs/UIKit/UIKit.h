@@ -63,6 +63,7 @@ void UIGraphicsBeginImageContextWithOptions(CGSize size, BOOL opaque, double sca
 UIImage *UIGraphicsGetImageFromCurrentImageContext(void);
 void UIGraphicsEndImageContext(void);
 void UIImageWriteToSavedPhotosAlbum(UIImage *image, id target, SEL selector, void *context);
+NSData *UIImageJPEGRepresentation(UIImage *image, double quality);
 @interface UIWindow : UIView
 @property (nonatomic, readonly) UIViewController *rootViewController;
 @property (nonatomic, readonly) BOOL isKeyWindow;

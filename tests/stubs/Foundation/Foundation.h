@@ -31,7 +31,7 @@ void dispatch_after(dispatch_time_t when, dispatch_queue_t queue, dispatch_block
 #define NS_ASSUME_NONNULL_BEGIN
 #define NS_ASSUME_NONNULL_END
 #define NS_ENUM(_t,_n) enum _n; typedef enum _n _n; enum _n
-@class NSString, NSArray, NSDictionary, NSNumber, NSNotificationCenter, NSUserDefaults, NSIndexPath, NSError;
+@class NSString, NSArray, NSDictionary, NSNumber, NSNotificationCenter, NSUserDefaults, NSIndexPath, NSError, NSData, NSFileManager, NSFileHandle;
 @protocol NSObject
 @end
 @interface NSObject <NSObject>
@@ -39,6 +39,7 @@ void dispatch_after(dispatch_time_t when, dispatch_queue_t queue, dispatch_block
 - (BOOL)isKindOfClass:(Class)c;
 - (BOOL)respondsToSelector:(SEL)s;
 - (id)valueForKey:(NSString *)k;
+- (NSString *)description;
 + (instancetype)alloc;
 - (instancetype)init;
 + (instancetype)new;
@@ -52,6 +53,11 @@ void dispatch_after(dispatch_time_t when, dispatch_queue_t queue, dispatch_block
 @property (readonly) NSUInteger length;
 - (unsigned short)characterAtIndex:(NSUInteger)i;
 - (BOOL)hasPrefix:(NSString *)s;
+- (NSString *)stringByAppendingPathComponent:(NSString *)s;
+- (NSString *)substringToIndex:(NSUInteger)i;
+- (NSData *)dataUsingEncoding:(NSUInteger)e;
+- (BOOL)writeToFile:(NSString *)p atomically:(BOOL)a encoding:(NSUInteger)e error:(NSError **)err;
+@property (readonly) NSUInteger hash;
 - (NSInteger)compare:(NSString *)s;
 @property (readonly) const char *UTF8String;
 @end
@@ -102,7 +108,27 @@ void dispatch_after(dispatch_time_t when, dispatch_queue_t queue, dispatch_block
 @end
 @interface NSDate : NSObject
 + (instancetype)distantFuture;
++ (instancetype)date;
+@property (readonly) NSTimeInterval timeIntervalSince1970;
 @end
+@interface NSData : NSObject
+- (BOOL)writeToFile:(NSString *)p atomically:(BOOL)a;
+@end
+@interface NSFileManager : NSObject
++ (instancetype)defaultManager;
+- (BOOL)createDirectoryAtPath:(NSString *)p withIntermediateDirectories:(BOOL)i attributes:(NSDictionary *)a error:(NSError **)e;
+@end
+@interface NSFileHandle : NSObject
++ (instancetype)fileHandleForWritingAtPath:(NSString *)p;
+- (void)seekToEndOfFile;
+- (void)writeData:(NSData *)d;
+- (void)closeFile;
+@end
+typedef NSUInteger NSSearchPathDirectory;
+typedef NSUInteger NSSearchPathDomainMask;
+enum { NSDocumentDirectory = 9, NSUserDomainMask = 1, NSUTF8StringEncoding = 4 };
+NSArray *NSSearchPathForDirectoriesInDomains(NSSearchPathDirectory d, NSSearchPathDomainMask m, BOOL e);
+NSString *NSTemporaryDirectory(void);
 @interface NSIndexPath : NSObject
 @property (readonly) NSInteger row;
 @property (readonly) NSInteger section;
