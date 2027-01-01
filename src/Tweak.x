@@ -61,6 +61,34 @@ static Class HKClass(NSString *name) {
     return objc_getClass(name.UTF8String);
 }
 
+// Instagram 460 : classes Swift préfixées par leur module, ex.
+// IGDirectVisualMessageViewerEventLogger.IGDirectVisualMessageViewerEventLogger
+// (diagnostic Hosit : classe « absente » sous le nom court, donc
+// accusés/Seen jamais hookés). Recherche par suffixe exact.
+static BOOL HKClassNameHasSuffix(const char *name, const char *suffix) {
+    if (!name || !suffix) return NO;
+    size_t n = strlen(name), m = strlen(suffix);
+    if (n == m) return strcmp(name, suffix) == 0;
+    return n > m && name[n - m - 1] == '.' &&
+           strcmp(name + n - m, suffix) == 0;
+}
+static Class HKClassBySuffix(NSString *suffix) {
+    Class exact = HKClass(suffix);
+    if (exact) return exact;
+    unsigned int count = 0;
+    Class *classes = objc_copyClassList(&count);
+    Class found = Nil;
+    for (unsigned int i = 0; classes && i < count; i++) {
+        if (HKClassNameHasSuffix(class_getName(classes[i]),
+                                 suffix.UTF8String)) {
+            found = classes[i];
+            break;
+        }
+    }
+    if (classes) free(classes);
+    return found;
+}
+
 // Principe transposé des tweaks WhatsApp publics (WAImmortal
 // "Hook Status", Watusi mis à jour à chaque version WhatsApp) :
 // savoir quels hooks sont installés et lesquels ont réellement été
@@ -78,6 +106,7 @@ static long hk_activitySetter = 0;
 static long hk_activityMDCore = 0;
 static long hk_activitySeenSent = 0;
 static long hk_activitySaved = 0;
+static long hk_activityArchived = 0;
 #define HK_ACTIVITY_INC(counter) __sync_add_and_fetch(&(counter), 1)
 
 NSString *HKHookActivitySummary(void) {
@@ -95,7 +124,7 @@ NSString *HKHookActivitySummary(void) {
     NSMutableArray<NSString *> *present = [NSMutableArray array];
     NSMutableArray<NSString *> *missing = [NSMutableArray array];
     for (NSString *name in keyClasses) {
-        [(HKClass(name) ? present : missing) addObject:name];
+        [(HKClassBySuffix(name) ? present : missing) addObject:name];
     }
     return [NSString stringWithFormat:
         @"État des hooks (depuis l'ouverture d'Instagram)\n"
@@ -104,13 +133,13 @@ NSString *HKHookActivitySummary(void) {
         @"Applicators interceptés : %ld, suppressions/expirations avalées : %ld, "
         @"vue unique forcée rejouable : %ld, minuteurs refusés : %ld, "
         @"suppressions MDCore avalées : %ld, Seen envoyés : %ld, "
-        @"médias enregistrés : %ld\n"
+        @"médias enregistrés : %ld, archivés localement : %ld\n"
         @"Mode sûr : %@, écran principal vu (hooks après connexion) : %@",
         present.count ? [present componentsJoinedByString:@", "] : @"aucune",
         missing.count ? [missing componentsJoinedByString:@", "] : @"aucune",
         hk_activityApplicator, hk_activitySwallowed, hk_activityViewOnce,
         hk_activitySetter, hk_activityMDCore, hk_activitySeenSent,
-        hk_activitySaved,
+        hk_activitySaved, hk_activityArchived,
         [[HKPreferences sharedPreferences] safeMode] ? @"oui" : @"non",
         hk_mainUISeen ? @"oui" : @"pas encore"];
 }
@@ -472,9 +501,8 @@ static BOOL HKIsExactScheduler(id self) {
         "IGDirectCacheDisappearingMessagesExpirationScheduler") == 0;
 }
 static BOOL HKIsEventLogger(id self) {
-    const char *raw = class_getName(object_getClass(self));
-    return raw && strcmp(raw,
-        "IGDirectVisualMessageViewerEventLogger") == 0;
+    return HKClassNameHasSuffix(class_getName(object_getClass(self)),
+        "IGDirectVisualMessageViewerEventLogger");
 }
 
 static BOOL HKShouldSwallow(id self, SEL sel) {
@@ -961,6 +989,42 @@ static void HKScanOwnMethods(Class cls, BOOL classMethod, NSString *classLower) 
 // exacts : classe exacte + sélecteur exact + méthode définie par la
 // classe + arité 0 + type de retour vérifié. Mode sûr gardé, aucun
 // balayage large ajouté, installation après connexion seulement.
+// Archive locale seulement (Documents/HositKeepArchive dans le bac à
+// sable Instagram) : l'expiration et le vu serveur restent normaux,
+// donc chez l'autre ça disparaît. Ici on garde une copie locale des
+// messages sur le point d'expirer et des médias vue unique ouverts,
+// en plus du blocage de la purge locale. Aucun réseau.
+static NSString *HKArchiveDirectory(void) {
+    NSArray *paths = NSSearchPathForDirectoriesInDomains(
+        NSDocumentDirectory, NSUserDomainMask, YES);
+    NSString *base = paths.count ? paths[0] : NSTemporaryDirectory();
+    NSString *dir = [base stringByAppendingPathComponent:@"HositKeepArchive"];
+    [[NSFileManager defaultManager] createDirectoryAtPath:dir
+        withIntermediateDirectories:YES attributes:nil error:nil];
+    return dir;
+}
+static void HKArchiveText(NSString *text) {
+    if (!text.length) return;
+    static NSUInteger lastHash = 0;
+    NSUInteger hash = text.hash;
+    if (hash == lastHash) return;
+    lastHash = hash;
+    NSString *path = [HKArchiveDirectory()
+        stringByAppendingPathComponent:@"messages.txt"];
+    NSString *entry = [NSString stringWithFormat:@"\n--- %@ ---\n%@\n",
+        [NSDate date], text.length > 4000
+            ? [text substringToIndex:4000] : text];
+    NSFileHandle *handle = [NSFileHandle fileHandleForWritingAtPath:path];
+    if (!handle) {
+        [entry writeToFile:path atomically:YES
+                  encoding:NSUTF8StringEncoding error:nil];
+    } else {
+        [handle seekToEndOfFile];
+        [handle writeData:[entry dataUsingEncoding:NSUTF8StringEncoding]];
+        [handle closeFile];
+    }
+    HK_ACTIVITY_INC(hk_activityArchived);
+}
 static BOOL HKKeepEphemeralOn(void) {
     return [[HKPreferences sharedPreferences] keepEphemeralMessages];
 }
@@ -980,10 +1044,16 @@ static void hk_exactSwallowVoid0(id self, SEL _cmd) {
     IMP o = HKScanOriginal(self, _cmd, NO);
     if (o) ((void (*)(id, SEL))o)(self, _cmd);
 }
-static id hk_exactSwallowId0(id self, SEL _cmd) {
-    if (HKKeepEphemeralOn()) { HK_ACTIVITY_INC(hk_activitySwallowed); return nil; }
+static id hk_exactEarliest(id self, SEL _cmd) {
+    // Expiration normale : résultat d'origine rendu tel quel (le
+    // scheduler et le tracker vu serveur travaillent normalement,
+    // disparition chez l'autre). Copie locale avant expiration.
     IMP o = HKScanOriginal(self, _cmd, NO);
-    return o ? ((id (*)(id, SEL))o)(self, _cmd) : nil;
+    id result = o ? ((id (*)(id, SEL))o)(self, _cmd) : nil;
+    if (HKKeepEphemeralOn() && result) {
+        @try { HKArchiveText([result description]); } @catch (NSException *e) {}
+    }
+    return result;
 }
 static BOOL hk_exactSwallowBool0(id self, SEL _cmd) {
     if (HKKeepEphemeralOn()) { HK_ACTIVITY_INC(hk_activitySwallowed); return NO; }
@@ -992,31 +1062,6 @@ static BOOL hk_exactSwallowBool0(id self, SEL _cmd) {
 }
 static NSInteger hk_exactSwallowInteger0(id self, SEL _cmd) {
     if (HKKeepEphemeralOn()) { HK_ACTIVITY_INC(hk_activitySwallowed); return 0; }
-    IMP o = HKScanOriginal(self, _cmd, NO);
-    return o ? ((NSInteger (*)(id, SEL))o)(self, _cmd) : 0;
-}
-static BOOL hk_exactHasExpired(id self, SEL _cmd) {
-    if (HKKeepEphemeralOn()) { HK_ACTIVITY_INC(hk_activitySetter); return NO; }
-    IMP o = HKScanOriginal(self, _cmd, NO);
-    return o ? ((BOOL (*)(id, SEL))o)(self, _cmd) : NO;
-}
-static id hk_exactExpiryDate(id self, SEL _cmd) {
-    if (HKKeepEphemeralOn()) { HK_ACTIVITY_INC(hk_activitySetter); return [NSDate distantFuture]; }
-    IMP o = HKScanOriginal(self, _cmd, NO);
-    return o ? ((id (*)(id, SEL))o)(self, _cmd) : nil;
-}
-static double hk_exactDurationDouble(id self, SEL _cmd) {
-    if (HKKeepEphemeralOn()) { HK_ACTIVITY_INC(hk_activitySetter); return 4102444800.0; }
-    IMP o = HKScanOriginal(self, _cmd, NO);
-    return o ? ((double (*)(id, SEL))o)(self, _cmd) : 0;
-}
-static float hk_exactDurationFloat(id self, SEL _cmd) {
-    if (HKKeepEphemeralOn()) { HK_ACTIVITY_INC(hk_activitySetter); return 4102444800.0f; }
-    IMP o = HKScanOriginal(self, _cmd, NO);
-    return o ? ((float (*)(id, SEL))o)(self, _cmd) : 0;
-}
-static NSInteger hk_exactDurationInteger(id self, SEL _cmd) {
-    if (HKKeepEphemeralOn()) { HK_ACTIVITY_INC(hk_activitySetter); return 4102444800LL; }
     IMP o = HKScanOriginal(self, _cmd, NO);
     return o ? ((NSInteger (*)(id, SEL))o)(self, _cmd) : 0;
 }
@@ -1040,28 +1085,22 @@ static void HKInstallExact0(NSString *className, SEL sel,
     if (imp) HKSwizzleOwn(cls, sel, imp, NO);
 }
 static void HKInstallExact460Hooks(void) {
+    // Purge locale seulement avalée : messages gardés chez Hosit.
     HKInstallExact0(@"IGDirectCache",
         @selector(purgeExpiredDisappearingMessages),
-        (IMP)hk_exactSwallowVoid0, (IMP)hk_exactSwallowId0,
+        (IMP)hk_exactSwallowVoid0, NULL,
         (IMP)hk_exactSwallowBool0, (IMP)hk_exactSwallowInteger0, NULL, NULL);
+    // earliest… : archive locale, résultat normal (expiration et
+    // vu serveur inchangés, disparition chez l'autre).
     HKInstallExact0(@"IGDirectCache",
         @selector(earliestExpiringDisappearingMessages),
-        (IMP)hk_exactSwallowVoid0, (IMP)hk_exactSwallowId0,
-        (IMP)hk_exactSwallowBool0, (IMP)hk_exactSwallowInteger0, NULL, NULL);
-    // Pas de hook sur sendDisappearingMessagesAfterViewSeenState.
-    HKInstallExact0(@"IGDirectEphemeralMessageMetadata",
-        @selector(hasExpired),
-        NULL, NULL, (IMP)hk_exactHasExpired, NULL, NULL, NULL);
-    HKInstallExact0(@"IGDirectEphemeralMessageMetadata",
-        @selector(afterSendExpiryDate),
-        NULL, (IMP)hk_exactExpiryDate, NULL, NULL, NULL, NULL);
-    HKInstallExact0(@"IGDirectEphemeralMessageMetadata",
-        @selector(afterViewExpiryDate),
-        NULL, (IMP)hk_exactExpiryDate, NULL, NULL, NULL, NULL);
-    HKInstallExact0(@"IGDirectEphemeralMessageMetadata",
-        @selector(afterViewExpiryDurationInSeconds),
-        NULL, NULL, NULL, (IMP)hk_exactDurationInteger,
-        (IMP)hk_exactDurationDouble, (IMP)hk_exactDurationFloat);
+        NULL, (IMP)hk_exactEarliest, NULL, NULL, NULL, NULL);
+    // Métadonnées IGDirectEphemeralMessageMetadata jamais hookées :
+    // hasExpired NO / dates repoussées (16864 minuteurs refusés au
+    // diagnostic) empêchaient l'expiration normale et le tracker
+    // d'envoyer le vu au serveur, donc rien ne disparaissait chez
+    // l'autre. Pas de hook non plus sur
+    // sendDisappearingMessagesAfterViewSeenState.
 }
 
 // Cause probable de l'échec chez Hosit : les classes Direct
@@ -1100,7 +1139,7 @@ static void HKScanDirectClasses(void) {
         BOOL safe = [[HKPreferences sharedPreferences] safeMode];
         BOOL exactGeneric =
             strcmp(name, "IGDirectCacheDisappearingMessagesExpirationScheduler") == 0 ||
-            strcmp(name, "IGDirectVisualMessageViewerEventLogger") == 0;
+            HKClassNameHasSuffix(name, "IGDirectVisualMessageViewerEventLogger");
         if (!safe || exactGeneric) {
             HKScanOwnMethods(classes[i], NO, classLower);
             HKScanOwnMethods(classes[i], YES, classLower);
@@ -1344,38 +1383,87 @@ static void HKInstallViewerOverlay(UIViewController *viewer) {
     [viewer.view bringSubviewToFront:overlay];
 }
 
-static IMP hk_orig_viewerDidAppear = NULL;
+static void HKArchiveViewerMedia(UIViewController *viewer) {
+    // Copie locale du média vue unique dès la première ouverture :
+    // viewMode forcé seul ne suffit pas (état vu local/serveur,
+    // média impossible à revoir chez Hosit). L'archive reste
+    // rejouable/enregistrable même après disparition normale.
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
+                                 (int64_t)(0.6 * NSEC_PER_SEC)),
+                   dispatch_get_main_queue(), ^{
+        if (!viewer.view.window) return;
+        CGFloat bestArea = 10000.0;
+        UIImageView *imageView = HKFindLargestImageView(viewer.view, &bestArea);
+        UIImage *image = imageView.image;
+        if (!image) {
+            UIView *overlay = [viewer.view viewWithTag:kHKOverlayTag];
+            overlay.hidden = YES;
+            UIGraphicsBeginImageContextWithOptions(viewer.view.bounds.size, NO, 0);
+            [viewer.view drawViewHierarchyInRect:viewer.view.bounds
+                             afterScreenUpdates:NO];
+            image = UIGraphicsGetImageFromCurrentImageContext();
+            UIGraphicsEndImageContext();
+            overlay.hidden = NO;
+        }
+        NSData *jpeg = image ? UIImageJPEGRepresentation(image, 0.9) : nil;
+        if (!jpeg) return;
+        NSString *name = [NSString stringWithFormat:@"media-%lld.jpg",
+            (long long)[[NSDate date] timeIntervalSince1970]];
+        if ([jpeg writeToFile:[HKArchiveDirectory()
+                stringByAppendingPathComponent:name] atomically:YES]) {
+            HK_ACTIVITY_INC(hk_activityArchived);
+        }
+    });
+}
 static void hk_viewerDidAppear(UIViewController *self, SEL _cmd, BOOL animated) {
-    if (hk_orig_viewerDidAppear) {
-        ((void (*)(id, SEL, BOOL))hk_orig_viewerDidAppear)(self, _cmd, animated);
+    IMP original = HKScanOriginal(self, _cmd, NO);
+    if (original) {
+        ((void (*)(id, SEL, BOOL))original)(self, _cmd, animated);
     }
     HKInstallViewerOverlay(self);
+    if (HKDisableViewOnceLimitations()) HKArchiveViewerMedia(self);
 }
 
 static void HKInstallViewerHooks(void) {
-    Class viewer = HKClass(@"IGDirectVisualMessageViewerController");
-    if (!viewer) return;
-    if (!class_getInstanceMethod(viewer, @selector(hk_markSeenTapped:))) {
-        class_addMethod(viewer, @selector(hk_markSeenTapped:),
-                        (IMP)hk_markSeenTapped, "v@:@");
-        class_addMethod(viewer, @selector(hk_saveEphemeralTapped:),
-                        (IMP)hk_saveEphemeralTapped, "v@:@");
-        class_addMethod(viewer,
-            @selector(hk_saveFinished:didFinishSavingWithError:contextInfo:),
-            (IMP)hk_saveFinished, "v@:@@^v");
+    // Lecteurs réels : vue unique et média agrégé (diagnostic 460 :
+    // IGDirectAggregatedMediaViewerViewController présent), noms
+    // courts ou préfixés module Swift. Boutons Seen/Enregistrer sur
+    // les deux, signature viewDidAppear: stricte void + BOOL,
+    // implémentation d'origine par classe dans le registre.
+    for (NSString *name in @[@"IGDirectVisualMessageViewerController",
+                             @"IGDirectAggregatedMediaViewerViewController"]) {
+        Class viewer = HKClassBySuffix(name);
+        if (!viewer) continue;
+        if (!class_getInstanceMethod(viewer, @selector(hk_markSeenTapped:))) {
+            class_addMethod(viewer, @selector(hk_markSeenTapped:),
+                            (IMP)hk_markSeenTapped, "v@:@");
+            class_addMethod(viewer, @selector(hk_saveEphemeralTapped:),
+                            (IMP)hk_saveEphemeralTapped, "v@:@");
+            class_addMethod(viewer,
+                @selector(hk_saveFinished:didFinishSavingWithError:contextInfo:),
+                (IMP)hk_saveFinished, "v@:@@^v");
+        }
+        Method method = class_getInstanceMethod(viewer, @selector(viewDidAppear:));
+        if (!method) continue;
+        char *returnRaw = method_copyReturnType(method);
+        char ret = returnRaw ? returnRaw[0] : 0;
+        free(returnRaw);
+        char *argRaw = method_copyArgumentType(method, 2);
+        char arg = argRaw ? argRaw[0] : 0;
+        free(argRaw);
+        if (ret != 'v' || (arg != 'B' && arg != 'c')) continue;
+        pthread_mutex_lock(&hk_scanLock);
+        if (!hk_scanOriginals) hk_scanOriginals = [NSMutableDictionary dictionary];
+        NSString *key = HKScanKey(viewer, @selector(viewDidAppear:));
+        if (!hk_scanOriginals[key]) {
+            IMP previous = class_replaceMethod(viewer,
+                @selector(viewDidAppear:), (IMP)hk_viewerDidAppear,
+                method_getTypeEncoding(method));
+            hk_scanOriginals[key] = [NSValue valueWithPointer:
+                (void *)(previous ?: method_getImplementation(method))];
+        }
+        pthread_mutex_unlock(&hk_scanLock);
     }
-    // Signature stricte : viewDidAppear: retour void, 1 argument BOOL.
-    Method method = class_getInstanceMethod(viewer, @selector(viewDidAppear:));
-    if (!method) return;
-    char *returnRaw = method_copyReturnType(method);
-    char ret = returnRaw ? returnRaw[0] : 0;
-    free(returnRaw);
-    char *argRaw = method_copyArgumentType(method, 2);
-    char arg = argRaw ? argRaw[0] : 0;
-    free(argRaw);
-    if (ret != 'v' || (arg != 'B' && arg != 'c')) return;
-    HKSwizzle(viewer, @selector(viewDidAppear:),
-              (IMP)hk_viewerDidAppear, &hk_orig_viewerDidAppear, NO);
 }
 
 #pragma mark - 3. Sans alerte capture d'écran
@@ -1585,13 +1673,13 @@ static BOOL HKInstallHooks(void) {
               (IMP)hk_detectScreenshotReport, &hk_orig_detectScreenshotReport, NO);
     // Classe réelle Instagram 460 (capture Hosit) : journal capture et
     // fin de lecture vue unique.
-    HKSwizzleOwn(HKClass(@"IGDirectVisualMessageViewerEventLogger"),
+    HKSwizzleOwn(HKClassBySuffix(@"IGDirectVisualMessageViewerEventLogger"),
         @selector(visualMessageViewerController:didDetectScreenshotForVisualMessage:atIndex:),
         (IMP)hk_eventLoggerScreenshot, NO);
-    HKSwizzleOwn(HKClass(@"IGDirectVisualMessageViewerEventLogger"),
+    HKSwizzleOwn(HKClassBySuffix(@"IGDirectVisualMessageViewerEventLogger"),
         @selector(visualMessageViewerController:didEndPlaybackForVisualMessage:atIndex:mediaCurrentTime:forNavType:),
         (IMP)hk_eventLoggerEndPlayback, NO);
-    HKSwizzleOwn(HKClass(@"IGDirectVisualMessageViewerEventLogger"),
+    HKSwizzleOwn(HKClassBySuffix(@"IGDirectVisualMessageViewerEventLogger"),
         @selector(visualMessageViewerController:didBeginPlaybackForVisualMessage:atIndex:),
         (IMP)hk_eventLoggerBeginPlayback, NO);
     HKInstallViewerHooks();
